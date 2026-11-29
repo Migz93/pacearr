@@ -1,3 +1,4 @@
+import { CredentialStorageError } from "./security/credentials.js";
 import type {
   AppSettings,
   DashboardResponse,
@@ -414,7 +415,7 @@ export class PacearrServices {
   }
 
   async discoverPlexUsers() {
-    const owner = this.db.getPlexOwner();
+    const owner = this.db.getPlexOwnerIdentity();
     if (!owner) throw new Error("Plex owner is not configured.");
     const users = await this.getPlex().getFriendsAndOwner(owner);
     const cachedUsers = await Promise.all(users.map(async (user) => ({
@@ -710,11 +711,7 @@ export class PacearrServices {
     }
 
     const errors: string[] = [];
-    const tautulliSettings = this.db.getTautulliSettings();
-    const repairHistoryAfterTriage = Boolean(
-      this.db.getPlexSettings()?.serverUrl
-      || (tautulliSettings.enabled && tautulliSettings.baseUrl && tautulliSettings.apiKey)
-    );
+    const repairHistoryAfterTriage = this.db.hasPlexConnection() || this.db.hasTautulliConnection();
     const automaticallyEnrolledSeriesIds = new Set<number>();
     for (const item of candidates) {
       const episodeCount = item.statistics?.totalEpisodeCount ?? item.statistics?.episodeCount ?? 0;
@@ -2162,7 +2159,14 @@ export class PacearrServices {
   private plexBehindTautulli(tautulli: TautulliIntegration): () => Promise<PlexIntegration | null> {
     let plex: Promise<PlexIntegration | null> | undefined;
     return () => plex ??= (async () => {
-      const plexSettings = this.db.getPlexSettings();
+      let plexSettings: PlexSettingsInput | null;
+      try {
+        plexSettings = this.db.getPlexSettings();
+      } catch (error) {
+        if (!(error instanceof CredentialStorageError)) throw error;
+        this.logger.warn("Plex metadata fallback unavailable", { error: error.message });
+        return null;
+      }
       if (!plexSettings?.machineIdentifier) return null;
       const tautulliServerId = await tautulli.getPlexServerId().catch((error: unknown) => {
         this.logger.warn("Could not read which Plex server Tautulli uses", { error: error instanceof Error ? error.message : String(error) });
@@ -2566,7 +2570,6 @@ export class PacearrServices {
     // incoming history against yet.
     const sonarrSeries = this.db.getSonarrLibraryCache()?.items.map((item) => item.series) ?? await this.getSonarr().getSeries();
     const seriesIndex = this.buildSeriesMatchIndex(sonarrSeries);
-    const plexSettings = this.db.getPlexSettings();
     const overlap = 5 * 60 * 1000;
     const syncState = this.db.getHistorySyncState();
     const withOverlap = (cursor: string | null) => cursor ? new Date(new Date(cursor).getTime() - overlap).toISOString() : undefined;
@@ -2586,6 +2589,7 @@ export class PacearrServices {
     const identityLookups = newSourceIdentityLookups();
 
     try {
+      const plexSettings = this.db.getPlexSettings();
       if (!plexSettings) throw new Error("Plex is not configured.");
       const plex = new PlexIntegration(plexSettings, this.logger);
       const plexIdentityScope = this.sourceIdentityScope("plex", plexSettings.serverUrl, plexSettings.machineIdentifier, plexSettings.token);
@@ -2647,9 +2651,9 @@ export class PacearrServices {
       this.logger.warn("Plex history import failed", { error: message });
     }
 
-    const tautulliSettings = this.db.getTautulliSettings();
-    if (tautulliSettings.enabled && tautulliSettings.baseUrl && tautulliSettings.apiKey) {
-      try {
+    try {
+      const tautulliSettings = this.db.getTautulliSettings();
+      if (tautulliSettings.apiKey) {
         const tautulli = new TautulliIntegration(tautulliSettings, this.logger);
         const tautulliIdentityScope = this.sourceIdentityScope("tautulli", tautulliSettings.baseUrl, tautulliSettings.apiKey);
         const { connection: tautulliConnection, fallbackConnection: tautulliFallback } = await this.tautulliConnection(tautulliSettings, tautulli);
@@ -2734,11 +2738,11 @@ export class PacearrServices {
           syncState.tautulli = { backfillComplete: true, cursor: this.db.getLatestWatchEventAt("tautulli", tautulliConnection), connection: tautulliConnection };
           this.db.saveHistorySyncState(syncState);
         }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        errors.push(message);
-        this.logger.warn("Tautulli history import failed", { error: message });
       }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(message);
+      this.logger.warn("Tautulli history import failed", { error: message });
     }
 
     // Dry-run records watch events but intentionally does not persist Sonarr

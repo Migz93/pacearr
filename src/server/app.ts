@@ -10,6 +10,7 @@ import type { RuntimeConfig } from "./config.js";
 import { DEFAULT_APP_SETTINGS, MAX_SAFE_RETENTION_DAYS, PacearrDatabase } from "./db/index.js";
 import { PlexIntegration } from "./integrations/plex.js";
 import { SonarrIntegration } from "./integrations/sonarr.js";
+import { CredentialStorageError } from "./security/credentials.js";
 import { TautulliIntegration } from "./integrations/tautulli.js";
 import { ImageCacheService } from "./image-cache.js";
 import { JobScheduler } from "./job-scheduler.js";
@@ -139,6 +140,16 @@ function parseServerUrl(url: string) {
     };
   } catch {
     return {};
+  }
+}
+
+function readPreviousConnection<T>(read: () => T): T | null {
+  try {
+    return read();
+  } catch (error) {
+    if (!(error instanceof CredentialStorageError)) throw error;
+    // A replacement must not depend on decrypting the value it replaces.
+    return null;
   }
 }
 
@@ -277,7 +288,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   app.post("/api/auth/plex", createSignInRateLimiter(logger), asyncRoute(async (req, res) => {
     const token = requiredString((req.body as { authToken?: string }).authToken, "authToken");
     const account = await PlexIntegration.fetchAccountByToken(token);
-    const existingOwner = db.getPlexOwner();
+    const existingOwner = db.getPlexOwnerIdentity();
     if (existingOwner && existingOwner.plexId !== account.plexId) {
       res.status(403).json({ error: "Only the configured Plex owner can sign in." });
       return;
@@ -303,14 +314,14 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   });
 
   app.post("/api/plex/discover", requireAuth, asyncRoute(async (req, res) => {
-    const token = requiredString((req.body as { token?: string }).token ?? db.getPlexOwner()?.plexToken, "token");
+    const token = requiredString((req.body as { token?: string }).token ?? db.getPlexOwnerToken(), "token");
     const servers = await PlexIntegration.discoverServers(token);
     logger.info("Plex server discovery completed", { servers: servers.length });
     res.json({ servers });
   }));
 
   app.get("/api/setup/plex/servers", requireAuth, asyncRoute(async (_req, res) => {
-    const token = requiredString(db.getPlexOwner()?.plexToken, "Plex owner token");
+    const token = requiredString(db.getPlexOwnerToken(), "Plex owner token");
     const servers = await PlexIntegration.discoverServers(token);
     const options: PlexConnectionOption[] = [];
     for (const server of servers) {
@@ -335,25 +346,23 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   }));
 
   app.post("/api/settings/plex/test", requireAuth, asyncRoute(async (req, res) => {
-    const owner = db.getPlexOwner();
-    if (!owner) throw new Error("Plex owner is not configured.");
-    const settings = buildPlexSettingsFromPayload(owner.plexToken, req.body as PlexConfigPayload);
+    const token = requiredString(db.getPlexOwnerToken(), "Plex owner token");
+    const settings = buildPlexSettingsFromPayload(token, req.body as PlexConfigPayload);
     const result = await new PlexIntegration(settings, logger).testConnection();
-    res.status(result.ok ? 200 : 400).json(result.ok ? { ok: true, message: result.message } : result);
+    res.status(result.ok ? 200 : 400).json({ ok: result.ok, message: result.message });
   }));
 
   app.post("/api/settings/plex", requireAuth, asyncRoute(async (req, res) => {
-    const owner = db.getPlexOwner();
-    if (!owner) throw new Error("Plex owner is not configured.");
-    const previousSettings = db.getPlexSettings();
-    const settings = buildPlexSettingsFromPayload(owner.plexToken, req.body as PlexConfigPayload);
+    const token = requiredString(db.getPlexOwnerToken(), "Plex owner token");
+    const previousSettings = readPreviousConnection(() => db.getPlexSettings());
+    const settings = buildPlexSettingsFromPayload(token, req.body as PlexConfigPayload);
     const result = await new PlexIntegration(settings, logger).testConnection();
     if (!result.ok) {
-      res.status(400).json(result);
+      res.status(400).json({ ok: result.ok, message: result.message });
       return;
     }
     if (!settings.machineIdentifier) {
-      settings.machineIdentifier = result.message.match(/\(([^)]+)\)/)?.[1] ?? "";
+      settings.machineIdentifier = result.machineIdentifier ?? "";
     }
     db.savePlexSettings(settings);
     services.invalidateSourceIdentityScope("plex");
@@ -379,23 +388,22 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   }));
 
   app.post("/api/settings/sonarr/test", requireAuth, asyncRoute(async (req, res) => {
-    const existing = db.getSonarrSettings();
     const settings = {
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),
-      apiKey: requiredString(req.body.apiKey || existing?.apiKey, "apiKey"),
+      apiKey: requiredString((typeof req.body.apiKey === "string" && req.body.apiKey.trim()) || db.getSonarrSettings()?.apiKey, "apiKey"),
     };
-    res.json(await new SonarrIntegration(settings, logger).testConnection());
+    const { ok, message } = await new SonarrIntegration(settings, logger).testConnection();
+    res.json({ ok, message });
   }));
 
   app.post("/api/settings/sonarr", requireAuth, asyncRoute(async (req, res) => {
-    const existing = db.getSonarrSettings();
     const settings = {
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),
-      apiKey: requiredString(req.body.apiKey || existing?.apiKey, "apiKey"),
+      apiKey: requiredString((typeof req.body.apiKey === "string" && req.body.apiKey.trim()) || db.getSonarrSettings()?.apiKey, "apiKey"),
     };
     const result = await new SonarrIntegration(settings, logger).testConnection();
     if (!result.ok) {
-      res.status(400).json(result);
+      res.status(400).json({ ok: result.ok, message: result.message });
       return;
     }
     db.saveSonarrSettings(settings);
@@ -447,32 +455,30 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   }));
 
   app.post("/api/settings/tautulli/test", requireAuth, asyncRoute(async (req, res) => {
-    const existing = db.getTautulliSettings();
     const settings = {
       enabled: true,
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),
-      apiKey: requiredString(req.body.apiKey || existing.apiKey, "apiKey"),
+      apiKey: requiredString((typeof req.body.apiKey === "string" && req.body.apiKey.trim()) || db.getTautulliApiKey(), "apiKey"),
     };
-    res.json(await new TautulliIntegration(settings, logger).testConnection());
+    const { ok, message } = await new TautulliIntegration(settings, logger).testConnection();
+    res.json({ ok, message });
   }));
 
   app.post("/api/settings/tautulli", requireAuth, (req, res) => {
     const body = req.body as { enabled?: boolean; baseUrl?: string; apiKey?: string };
-    const existing = db.getTautulliSettings();
-    const tautulliSettings = {
-      enabled: Boolean(body.enabled),
-      baseUrl: typeof body.baseUrl === "string" ? body.baseUrl.trim() : "",
-      apiKey: typeof body.apiKey === "string" && body.apiKey.trim() ? body.apiKey.trim() : existing.apiKey,
-    };
-    db.saveTautulliSettings(tautulliSettings);
-    const usable = tautulliSettings.enabled && Boolean(tautulliSettings.baseUrl && tautulliSettings.apiKey);
-    const wasUsable = existing.enabled && Boolean(existing.baseUrl && existing.apiKey);
+    const enabled = Boolean(body.enabled);
+    const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+    const replacement = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    const existing = enabled && baseUrl ? readPreviousConnection(() => db.getTautulliSettings()) : null;
+    const apiKey = enabled && baseUrl ? replacement || existing?.apiKey || db.getTautulliApiKey() : "";
+    db.saveTautulliSettings({ enabled, baseUrl, ...(replacement ? { apiKey: replacement } : {}) });
+    const usable = Boolean(enabled && baseUrl && apiKey);
     scheduler?.updateJob("tautulli-session-check", { enabled: usable });
     services.invalidateSourceIdentityScope("tautulli");
-    logger.info("Tautulli settings saved", { enabled: tautulliSettings.enabled, configured: Boolean(tautulliSettings.baseUrl && tautulliSettings.apiKey) });
+    logger.info("Tautulli settings saved", { enabled, configured: usable });
     // Import a newly usable or changed Tautulli's history now rather than at the
     // next scheduled import.
-    if (usable && (!wasUsable || existing.baseUrl !== tautulliSettings.baseUrl || existing.apiKey !== tautulliSettings.apiKey)) {
+    if (usable && (!existing?.enabled || existing.baseUrl !== baseUrl || existing.apiKey !== apiKey)) {
       scheduler?.runNowOrQueue("history-import");
     }
     res.json({ ok: true, tautulli: db.getTautulliSettingsView() });
@@ -946,6 +952,11 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   app.get(/.*/, (_req, res) => res.sendFile(path.join(clientDir, "index.html")));
 
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (error instanceof CredentialStorageError) {
+      logger.warn(error.message);
+      res.status(500).json({ error: error.message });
+      return;
+    }
     const id = crypto.randomUUID();
     logger.error("Request failed", { id, error: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack : undefined });
     res.status(500).json({ error: error instanceof Error ? error.message : String(error), id });

@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import test from "node:test";
-import { hashSessionId, isValidSignature } from "../../src/server/auth.js";
+import { createApp } from "../../src/server/app.js";
+import { hashSessionId, isValidSignature, signedValue } from "../../src/server/auth.js";
 import type { RuntimeConfig } from "../../src/server/config.js";
 import { PacearrDatabase } from "../../src/server/db/index.js";
 import { runMigrations } from "../../src/server/db/migrations.js";
@@ -114,4 +115,129 @@ test("integration request paths cannot replace the configured origin", () => {
   assert.throws(() => buildIntegrationUrl("https://sonarr.example/base", "https://attacker.example/api"), /must be relative/);
   assert.throws(() => buildIntegrationUrl("https://sonarr.example/base", "file:///etc/passwd"), /must be relative/);
   assert.throws(() => buildIntegrationUrl("https://sonarr.example/base", "//attacker.example/api"), /must be relative/);
+});
+
+test("credential editors recover without exposing credentials in connection results or logs", async (t) => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "pacearr-credential-routes-"));
+  const config: RuntimeConfig = { port: 9302, dataDir, sessionCookieName: "pacearr_test", sessionTtlMs: 60_000, logLevel: "info" };
+  const { app, db, logger, services } = createApp(config);
+  const raw = new Database(path.join(dataDir, "pacearr.db"));
+  const ownerToken = "fixture-plex-owner-token";
+  const sonarrKey = "fixture-sonarr-key";
+  const tautulliKey = "fixture-tautulli-key";
+  const upstreamAccess = "fixture-upstream-access";
+  const upstreamRefresh = "fixture-upstream-refresh";
+  const malformed = "paenc:v1:damaged";
+  const secretValues = [ownerToken, sonarrKey, tautulliKey, upstreamAccess, upstreamRefresh, malformed];
+  const owner = { plexId: "owner", username: "owner", displayName: "Owner", email: null, avatarUrl: null, plexToken: ownerToken };
+  db.savePlexOwner(owner);
+  db.savePlexSettings({ serverUrl: "https://plex.example", machineIdentifier: "server-id", token: ownerToken });
+  db.saveSonarrSettings({ baseUrl: "https://sonarr.example", apiKey: sonarrKey });
+  db.saveTautulliSettings({ enabled: true, baseUrl: "https://tautulli.example", apiKey: tautulliKey });
+  const damage = raw.prepare("UPDATE settings SET value = json_set(value, ?, ?) WHERE key = ?");
+  damage.run("$.plexToken", malformed, "plexOwner");
+  damage.run("$.token", malformed, "plex");
+  damage.run("$.apiKey", malformed, "sonarr");
+  damage.run("$.apiKey", malformed, "tautulli");
+
+  services.restartPlexSessionMonitor = () => {};
+  const sessionId = "existing-test-session";
+  db.createSession(sessionId, owner.plexId, new Date(Date.now() + 120_000).toISOString());
+  const cookie = `${config.sessionCookieName}=${sessionId}.${signedValue(db.getSessionSecret(), sessionId)}`;
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const base = `http://127.0.0.1:${address.port}`;
+  const originalFetch = globalThis.fetch;
+  let mode: "ok" | "fail" | "malformed" = "ok";
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.origin === base) return originalFetch(input, init);
+    const headers = new Headers(init?.headers);
+    const secret = headers.get("X-Plex-Token") ?? headers.get("X-Api-Key") ?? url.searchParams.get("X-Plex-Token") ?? url.searchParams.get("apikey");
+    if (mode === "fail") return new Response(`Echoed ${secret} ${upstreamRefresh}`, { status: 401, statusText: `Echoed ${secret}` });
+    if (mode === "malformed") return new Response(`{"accessToken":"${upstreamAccess}","refreshToken":"${upstreamRefresh}"`);
+    switch (url.pathname) {
+      case "/users/account.json":
+        assert.equal(secret, ownerToken);
+        return Response.json({ accessToken: upstreamAccess, refreshToken: upstreamRefresh, user: { id: "owner", username: "owner", title: "Owner", authToken: upstreamAccess } });
+      case "/api/v2/resources":
+        return Response.json([{
+          name: "Test Plex", clientIdentifier: "server-id", provides: "server", owned: true, accessToken: upstreamAccess,
+          connections: [{ uri: "https://plex.example", local: true }, { uri: `https://plex.example?token=${upstreamAccess}`, local: false }],
+        }]);
+      case "/identity":
+        assert.equal(secret, ownerToken);
+        return new Response('<MediaContainer machineIdentifier="server-id" />');
+      case "/api/users":
+        return new Response("<MediaContainer />");
+      case "/api/v3/system/status":
+        assert.equal(secret, sonarrKey);
+        return Response.json({ version: upstreamAccess, apiKey: sonarrKey });
+      case "/api/v2":
+        assert.equal(secret, tautulliKey);
+        return Response.json({ response: { result: "success", data: { tautulli_version: upstreamRefresh, apiKey: tautulliKey } } });
+      default:
+        throw new Error("Unexpected test request");
+    }
+  });
+
+  const request = async (pathname: string, body?: object, status = 200) => {
+    const response = await fetch(base + pathname, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const output = await response.text();
+    for (const secret of secretValues) assert.equal(output.includes(secret), false, pathname);
+    assert.equal(response.status, status, pathname);
+    return JSON.parse(output);
+  };
+
+  try {
+    const settings = await request("/api/settings");
+    assert.equal(settings.plex.tokenConfigured, false);
+    assert.equal(settings.sonarr.apiKeyConfigured, false);
+    assert.equal(settings.tautulli.apiKeyConfigured, false);
+    assert.equal((await request("/api/auth/session")).authenticated, true, "damaged owner token does not invalidate the session");
+    assert.match((await request("/api/settings/sonarr/test", { baseUrl: "https://sonarr.example" }, 500)).error, /could not be decrypted/);
+
+    await request("/api/settings/tautulli", { enabled: false, baseUrl: "https://tautulli.example" });
+    assert.equal(raw.prepare("SELECT json_extract(value, '$.apiKey') FROM settings WHERE key = 'tautulli'").pluck().get(), malformed);
+    assert.deepEqual(await request("/api/auth/plex", { authToken: ownerToken }), {
+      ok: true, user: { plexId: "owner", username: "owner", displayName: "Owner", email: null, avatarUrl: null },
+    });
+    const discovery = await request("/api/setup/plex/servers");
+    assert.equal(discovery.length, 1);
+    assert.equal(discovery[0].uri, "https://plex.example");
+    const plex = { mode: "preset", machineIdentifier: "server-id", serverUrl: "https://plex.example" };
+    const sonarr = { baseUrl: "https://sonarr.example", apiKey: sonarrKey };
+    const tautulli = { enabled: true, baseUrl: "https://tautulli.example", apiKey: tautulliKey };
+    assert.deepEqual(await request("/api/settings/plex/test", plex), { ok: true, message: "Connected to Plex." });
+    assert.equal((await request("/api/settings/plex", plex)).plex.tokenConfigured, true);
+    assert.equal((await request("/api/settings/sonarr", sonarr)).sonarr.apiKeyConfigured, true);
+    assert.equal((await request("/api/settings/tautulli", tautulli)).tautulli.apiKeyConfigured, true);
+    assert.deepEqual(await request("/api/settings/sonarr/test", { ...sonarr, apiKey: "" }), { ok: true, message: "Connected to Sonarr." });
+    assert.deepEqual(await request("/api/settings/tautulli/test", { ...tautulli, apiKey: "" }), { ok: true, message: "Connected to Tautulli." });
+
+    for (const failure of ["fail", "malformed"] as const) {
+      mode = failure;
+      assert.equal((await request("/api/auth/plex", { authToken: ownerToken }, 500)).ok, undefined);
+      assert.equal((await request("/api/settings/plex/test", plex, 400)).ok, false);
+      assert.equal((await request("/api/settings/sonarr/test", sonarr)).ok, false);
+      assert.equal((await request("/api/settings/sonarr", sonarr, 400)).ok, false);
+      assert.equal((await request("/api/settings/tautulli/test", tautulli)).ok, false);
+    }
+
+    logger.info("Credential metadata fixture", { apiKey: sonarrKey, credentialKey: tautulliKey, detail: malformed });
+    assert.deepEqual(logger.getRecentLogs(1)[0]?.meta, { apiKey: "[REDACTED]", credentialKey: "[REDACTED]", detail: "[REDACTED]" });
+    const entries = JSON.stringify(logger.getRecentLogs());
+    for (const secret of secretValues) assert.equal(entries.includes(secret), false);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    raw.close();
+    await logger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

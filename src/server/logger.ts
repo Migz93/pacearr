@@ -5,6 +5,12 @@ import DailyRotateFile from "winston-daily-rotate-file";
 import type { LogEntry } from "../shared/types.js";
 
 const LOG_RING_SIZE = 500;
+const SECRET_META_KEY = /^(?:authorization|(?:set[-_ ]?)?cookie|(?:x[-_ ]?)?(?:api[-_ ]?key|plex[-_ ]?token)|(?:auth|access|refresh|confirmation)[-_ ]?token|token|password|(?:key[-_ ]?material|credential[-_ ]?key|session[-_ ]?secret))$/i;
+const ENCRYPTED_CREDENTIAL = /paenc:v[0-9]+:[a-zA-Z0-9_-]+/g;
+
+function redactCredentialValue(value: string): string {
+  return value.replace(ENCRYPTED_CREDENTIAL, "[REDACTED]");
+}
 
 /**
  * Reduces arbitrary metadata to a plain, JSON-round-trippable value once, at the point
@@ -35,7 +41,9 @@ function sanitizeMeta(value: unknown): unknown {
   }
   let json: string | undefined;
   try {
-    json = JSON.stringify(value, function (this: unknown, _key, val: unknown) {
+    json = JSON.stringify(value, function (this: unknown, key, val: unknown) {
+      if (SECRET_META_KEY.test(key)) return "[REDACTED]";
+      if (typeof val === "string") return redactCredentialValue(val);
       if (typeof val === "bigint") return val.toString();
       if (typeof val === "object" && val !== null) {
         if (isAncestor(val, this)) return "[Circular]";
@@ -136,6 +144,7 @@ export class Logger {
     const timestamp = new Date().toISOString();
     // Sanitize once, before meta enters the ring or reaches winston - see sanitizeMeta's
     // comment for why patching individual downstream consumers isn't enough.
+    message = redactCredentialValue(message);
     const safeMeta = meta !== undefined ? sanitizeMeta(meta) : undefined;
     const entry: LogEntry = {
       timestamp,

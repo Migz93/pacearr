@@ -159,11 +159,11 @@ test("getShowGuids reports Tautulli's missing-metadata answer as its own error, 
       await assert.rejects(tautulli.getShowGuids(key), (error) => error instanceof TautulliMetadataUnavailableError && !isNotFoundError(error));
     }
     const failure = (message: string) => (error: unknown) => !(error instanceof TautulliMetadataUnavailableError) && !isNotFoundError(error) && error instanceof Error && error.message === message;
-    await assert.rejects(tautulli.getShowGuids("badRequest"), failure("Tautulli 400 Bad Request: Invalid apikey"));
-    await assert.rejects(tautulli.getShowGuids("apiDisabled"), failure("Tautulli 404 Not Found: API not enabled"));
-    await assert.rejects(tautulli.getShowGuids("down"), failure("Tautulli 503 Service Unavailable"));
+    await assert.rejects(tautulli.getShowGuids("badRequest"), failure("Tautulli returned HTTP 400."));
+    await assert.rejects(tautulli.getShowGuids("apiDisabled"), failure("Tautulli returned HTTP 404."));
+    await assert.rejects(tautulli.getShowGuids("down"), failure("Tautulli returned HTTP 503."));
     // Only Tautulli's own command error carries the missing-metadata meaning, never a 5xx.
-    await assert.rejects(tautulli.getShowGuids("proxyDown"), failure("Tautulli 503 Service Unavailable: Unable to retrieve metadata for rating_key 'proxyDown'"));
+    await assert.rejects(tautulli.getShowGuids("proxyDown"), failure("Tautulli returned HTTP 503."));
   } finally {
     globalThis.fetch = originalFetch;
   }

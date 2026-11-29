@@ -510,6 +510,7 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
   // Saving the connection re-tests it and re-discovers Plex users, so a save that only
   // flips the artwork toggle must not post it.
   const connectionDirty = !sameValues(connection, initialConnection);
+  const connectionNeedsRepair = Boolean(settings.plex?.serverUrl && !settings.plex.tokenConfigured);
   const dirty = connectionDirty || artworkEnabled !== initialArtwork;
   const status = useSaveStatus(onSavingChange);
 
@@ -560,7 +561,7 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
     }
   }
 
-  function save() {
+  function save(repairConnection = false) {
     const before = initial;
     return status.run(async () => {
       // The artwork PATCH goes first, so a failed PATCH can't leave an already-saved
@@ -569,7 +570,7 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
       // wanted: the route saves before it discovers users, so a failure there is most
       // often discovery, and a retry runs that again.
       if (artworkEnabled !== initialArtwork) await apiPatch("/api/settings/app", { artworkEnabled });
-      if (connectionDirty) await apiPost("/api/settings/plex", buildPayload());
+      if (connectionDirty || repairConnection) await apiPost("/api/settings/plex", buildPayload());
     }, reload, (fresh, saved) => {
       const after = plexFormFromSettings(fresh);
       setForm((current) => saved ? after : rebaseForm(current, before, after));
@@ -580,6 +581,13 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
     <SettingsTabForm saving={status.saving}>
       <SectionCard title="Connection" description="Connect Pacearr to your Plex server. Load your available servers, or enter the address yourself.">
         {serversError && <ErrorBanner className="mb-0" message={serversError} />}
+        {connectionNeedsRepair && (
+          <div className="space-y-2">
+            <ErrorBanner className="mb-0" message="The saved Plex connection credential is unavailable. Save the connection again. If that fails, sign in to Plex again first." />
+            {!dirty && <button type="button" className={secondaryButtonClass} disabled={stale || status.saving} onClick={() => void save(true)}>Save Plex connection again</button>}
+            {!dirty && status.error && <ErrorBanner className="mb-0" message={status.error} />}
+          </div>
+        )}
         <SettingRow label="Server" hint="Pick one of the servers on your Plex account." wide htmlFor="plex-server-select">
           <div className="grid grid-cols-[minmax(0,1fr)_40px] items-center gap-2">
             <SelectInput id="plex-server-select" aria-describedby="plex-server-select-hint" value={form.serverUri} onChange={(value) => {

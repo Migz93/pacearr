@@ -62,6 +62,13 @@ When changing the schema in the future:
   5. discover users
   6. enroll shows from the Sonarr show list
 
+The saved Plex owner and server tokens and the Sonarr and Tautulli API keys
+use AES-256-GCM in SQLite. Each write uses a fresh nonce and authenticates
+the credential's field and owner. A database-local key keeps SQLite restores
+self-contained and is separate from the session cookie signing key. Pacearr
+uses Plex sign-in and has no local password database. See
+[credential backup and restore](deployment.md#credential-backup-and-restore).
+
 ## Major Subsystems
 
 ### Show enrollment

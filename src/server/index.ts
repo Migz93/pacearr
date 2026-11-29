@@ -22,7 +22,6 @@ function isReady() {
 scheduler.setReadiness(isReady);
 
 const settings = db.getAppSettings();
-const tautulliSettings = db.getTautulliSettings();
 scheduler.registerRecurringJob({
   id: "session-check",
   intervalMs: settings.sessionPollIntervalMinutes * 60 * 1000,
@@ -45,7 +44,7 @@ scheduler.registerRecurringJob({
 scheduler.registerRecurringJob({
   id: "tautulli-session-check",
   intervalMs: settings.tautulliSessionPollIntervalMinutes * 60 * 1000,
-  enabled: tautulliSettings.enabled && Boolean(tautulliSettings.baseUrl && tautulliSettings.apiKey),
+  enabled: db.hasTautulliConnection(),
   task: () => services.checkTautulliActiveSessions().then(() => undefined),
 });
 scheduler.registerRecurringJob({
