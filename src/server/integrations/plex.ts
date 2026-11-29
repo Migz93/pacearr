@@ -160,12 +160,16 @@ export class PlexIntegration {
     return response;
   }
 
-  async testConnection(): Promise<ConnectionTestResult & { machineIdentifier?: string }> {
+  async testConnection({ requireLibraryAccess = false } = {}): Promise<ConnectionTestResult & { machineIdentifier?: string }> {
     try {
       const identity = await this.requestServerXml("/identity");
       const value: unknown = identity?.MediaContainer?.$?.machineIdentifier;
       const machineIdentifier = typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value) && value !== this.settings.token
         ? value : undefined;
+      if (requireLibraryAccess) {
+        const libraries = await this.requestServerXml("/library/sections");
+        if (libraries?.MediaContainer === undefined) throw new Error("Invalid Plex library response.");
+      }
       this.logger.info("Plex connection test succeeded");
       return { ok: true, message: "Connected to Plex.", machineIdentifier };
     } catch (error) {

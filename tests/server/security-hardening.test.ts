@@ -123,24 +123,25 @@ test("credential editors recover without exposing credentials in connection resu
   const { app, db, logger, services } = createApp(config);
   const raw = new Database(path.join(dataDir, "pacearr.db"));
   const ownerToken = "fixture-plex-owner-token";
+  const expiredServerToken = "fixture-expired-server-token";
   const sonarrKey = "fixture-sonarr-key";
   const tautulliKey = "fixture-tautulli-key";
   const upstreamAccess = "fixture-upstream-access";
   const upstreamRefresh = "fixture-upstream-refresh";
   const malformed = "paenc:v1:damaged";
-  const secretValues = [ownerToken, sonarrKey, tautulliKey, upstreamAccess, upstreamRefresh, malformed];
+  const secretValues = [ownerToken, expiredServerToken, sonarrKey, tautulliKey, upstreamAccess, upstreamRefresh, malformed];
   const owner = { plexId: "owner", username: "owner", displayName: "Owner", email: null, avatarUrl: null, plexToken: ownerToken };
   db.savePlexOwner(owner);
   db.savePlexSettings({ serverUrl: "https://plex.example", machineIdentifier: "server-id", token: ownerToken });
   db.saveSonarrSettings({ baseUrl: "https://sonarr.example", apiKey: sonarrKey });
   db.saveTautulliSettings({ enabled: true, baseUrl: "https://tautulli.example", apiKey: tautulliKey });
+  const readStoredPlex = raw.prepare("SELECT value FROM settings WHERE key = 'plex'").pluck();
   const damage = raw.prepare("UPDATE settings SET value = json_set(value, ?, ?) WHERE key = ?");
   damage.run("$.plexToken", malformed, "plexOwner");
   damage.run("$.token", malformed, "plex");
   damage.run("$.apiKey", malformed, "sonarr");
   damage.run("$.apiKey", malformed, "tautulli");
 
-  services.restartPlexSessionMonitor = () => {};
   const sessionId = "existing-test-session";
   db.createSession(sessionId, owner.plexId, new Date(Date.now() + 120_000).toISOString());
   const cookie = `${config.sessionCookieName}=${sessionId}.${signedValue(db.getSessionSecret(), sessionId)}`;
@@ -150,6 +151,10 @@ test("credential editors recover without exposing credentials in connection resu
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
   const originalFetch = globalThis.fetch;
+  let repairServerId = "server-id";
+  let rejectLibraryAccess = false;
+  let restartMonitorCalls = 0;
+  services.restartPlexSessionMonitor = () => { restartMonitorCalls++; };
   let mode: "ok" | "fail" | "malformed" | "command-error" = "ok";
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -170,7 +175,10 @@ test("credential editors recover without exposing credentials in connection resu
         }]);
       case "/identity":
         assert.equal(secret, ownerToken);
-        return new Response('<MediaContainer machineIdentifier="server-id" />');
+        return new Response(`<MediaContainer machineIdentifier="${repairServerId}" />`);
+      case "/library/sections":
+        assert.equal(secret, ownerToken);
+        return rejectLibraryAccess ? new Response(null, { status: 401 }) : new Response("<MediaContainer />");
       case "/api/users":
         return new Response("<MediaContainer />");
       case "/api/v3/system/status":
@@ -202,6 +210,7 @@ test("credential editors recover without exposing credentials in connection resu
     assert.equal(settings.sonarr.apiKeyConfigured, false);
     assert.equal(settings.tautulli.apiKeyConfigured, false);
     assert.equal((await request("/api/auth/session")).authenticated, true, "damaged owner token does not invalidate the session");
+    assert.match((await request("/api/settings/plex/repair", {}, 400)).error, /Sign in to Plex again/);
     assert.match((await request("/api/settings/sonarr/test", { baseUrl: "https://sonarr.example" }, 500)).error, /could not be decrypted/);
 
     assert.match((await request("/api/settings/tautulli", { enabled: false, baseUrl: `https://tautulli.example?apikey=${tautulliKey}` }, 400)).error, /without credentials/);
@@ -217,6 +226,26 @@ test("credential editors recover without exposing credentials in connection resu
     const sonarr = { baseUrl: "https://sonarr.example", apiKey: sonarrKey };
     const tautulli = { enabled: true, baseUrl: "https://tautulli.example", apiKey: tautulliKey };
     assert.deepEqual(await request("/api/settings/plex/test", plex), { ok: true, message: "Connected to Plex." });
+    assert.equal((await request("/api/settings/plex/repair", {})).plex.tokenConfigured, true);
+    assert.equal(db.getPlexSettings()?.token, ownerToken);
+    assert.equal(restartMonitorCalls, 1);
+
+    db.savePlexSettings({ serverUrl: "https://plex.example", machineIdentifier: "server-id", token: expiredServerToken });
+    assert.equal((await request("/api/settings")).plex.tokenConfigured, true);
+    const expiredConnection = readStoredPlex.get();
+    rejectLibraryAccess = true;
+    assert.equal((await request("/api/settings/plex/repair", {}, 400)).error, "Plex returned HTTP 401.");
+    assert.equal(readStoredPlex.get(), expiredConnection);
+    rejectLibraryAccess = false;
+    repairServerId = "different-server";
+    assert.match((await request("/api/settings/plex/repair", {}, 400)).error, /identity could not be verified/);
+    assert.equal(readStoredPlex.get(), expiredConnection);
+    assert.equal(restartMonitorCalls, 1);
+    repairServerId = "server-id";
+    assert.equal((await request("/api/settings/plex/repair", {})).plex.tokenConfigured, true);
+    assert.equal(db.getPlexSettings()?.token, ownerToken);
+    assert.equal(restartMonitorCalls, 2);
+
     assert.equal((await request("/api/settings/plex", plex)).plex.tokenConfigured, true);
     assert.equal((await request("/api/settings/sonarr", sonarr)).sonarr.apiKeyConfigured, true);
     assert.equal((await request("/api/settings/tautulli", tautulli)).tautulli.apiKeyConfigured, true);

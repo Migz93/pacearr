@@ -388,6 +388,43 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ ok: true, plex: db.getPlexSettingsView(), users: await services.listUsers() });
   }));
 
+  app.post("/api/settings/plex/repair", requireAuth, asyncRoute(async (_req, res) => {
+    const connection = db.getPlexSettingsView();
+    if (!connection?.serverUrl) {
+      res.status(400).json({ error: "Save a Plex server connection in Settings first." });
+      return;
+    }
+
+    let token: string | undefined;
+    try {
+      token = db.getPlexOwnerToken();
+    } catch (error) {
+      if (!(error instanceof CredentialStorageError)) throw error;
+    }
+    if (!token) {
+      res.status(400).json({ error: "Sign in to Plex again, then retry the connection repair." });
+      return;
+    }
+
+    const result = await new PlexIntegration({ ...connection, token }, logger).testConnection({ requireLibraryAccess: true });
+    if (!result.ok) {
+      res.status(400).json({ error: result.message });
+      return;
+    }
+    if (!result.machineIdentifier || (connection.machineIdentifier && result.machineIdentifier !== connection.machineIdentifier)) {
+      res.status(400).json({ error: "The Plex server identity could not be verified. Check the saved server address." });
+      return;
+    }
+    if (!db.repairPlexConnectionToken(connection, result.machineIdentifier, token)) {
+      res.status(409).json({ error: "The Plex account or server changed during validation. Reload Settings and try again." });
+      return;
+    }
+
+    services.invalidateSourceIdentityScope("plex");
+    services.restartPlexSessionMonitor();
+    res.json({ plex: db.getPlexSettingsView() });
+  }));
+
   app.post("/api/settings/sonarr/test", requireAuth, asyncRoute(async (req, res) => {
     const settings = {
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),

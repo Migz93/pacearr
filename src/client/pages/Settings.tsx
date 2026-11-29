@@ -510,10 +510,9 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
   // Saving the connection re-tests it and re-discovers Plex users, so a save that only
   // flips the artwork toggle must not post it.
   const connectionDirty = !sameValues(connection, initialConnection);
-  const connectionNeedsRepair = Boolean(settings.plex?.serverUrl && !settings.plex.tokenConfigured);
   const dirty = connectionDirty || artworkEnabled !== initialArtwork;
   const status = useSaveStatus(onSavingChange);
-
+  const [repairAction, setRepairAction] = useState(false);
 
   const groupedServers = useMemo(() => availableServers.map((option) => ({
     value: option.uri,
@@ -561,7 +560,17 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
     }
   }
 
-  function save(repairConnection = false) {
+  function repairConnection() {
+    setRepairAction(true);
+    return status.run(async () => {
+      await apiPost("/api/settings/plex/repair");
+    }, reload, (fresh) => {
+      setForm((current) => rebaseForm(current, initial, plexFormFromSettings(fresh)));
+    });
+  }
+
+  function save() {
+    setRepairAction(false);
     const before = initial;
     return status.run(async () => {
       // The artwork PATCH goes first, so a failed PATCH can't leave an already-saved
@@ -570,7 +579,7 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
       // wanted: the route saves before it discovers users, so a failure there is most
       // often discovery, and a retry runs that again.
       if (artworkEnabled !== initialArtwork) await apiPatch("/api/settings/app", { artworkEnabled });
-      if (connectionDirty || repairConnection) await apiPost("/api/settings/plex", buildPayload());
+      if (connectionDirty) await apiPost("/api/settings/plex", buildPayload());
     }, reload, (fresh, saved) => {
       const after = plexFormFromSettings(fresh);
       setForm((current) => saved ? after : rebaseForm(current, before, after));
@@ -581,11 +590,16 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
     <SettingsTabForm saving={status.saving}>
       <SectionCard title="Connection" description="Connect Pacearr to your Plex server. Load your available servers, or enter the address yourself.">
         {serversError && <ErrorBanner className="mb-0" message={serversError} />}
-        {connectionNeedsRepair && (
+        {settings.plex?.serverUrl && (
           <div className="space-y-2">
-            <ErrorBanner className="mb-0" message="The saved Plex connection credential is unavailable. Save the connection again. If that fails, sign in to Plex again first." />
-            {!dirty && <button type="button" className={secondaryButtonClass} disabled={stale || status.saving} onClick={() => void save(true)}>Save Plex connection again</button>}
-            {!dirty && status.error && <ErrorBanner className="mb-0" message={status.error} />}
+            {!settings.plex.tokenConfigured && (
+              <ErrorBanner className="mb-0" message="The saved Plex connection credential is unreadable. Save the connection again. If prompted, sign in to Plex again first." />
+            )}
+            <button type="button" className={secondaryButtonClass} disabled={stale || testing || status.saving} onClick={() => void repairConnection()}>
+              {repairAction && status.saving ? "Validating..." : "Save Plex connection again"}
+            </button>
+            {repairAction && status.error && <ErrorBanner className="mb-0" message={status.error} />}
+            {repairAction && status.success && <p role="status" className="text-sm text-success">Plex connection validated and saved.</p>}
           </div>
         )}
         <SettingRow label="Server" hint="Pick one of the servers on your Plex account." wide htmlFor="plex-server-select">
@@ -636,8 +650,8 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
       <UnsavedChangesBar
         dirty={dirty}
         saving={status.saving}
-        success={status.success}
-        error={status.error}
+        success={!repairAction && status.success}
+        error={repairAction ? null : status.error}
         onSave={() => void save()}
         onDiscard={() => { setForm(initial); status.clearError(); }}
         saveDisabled={stale}

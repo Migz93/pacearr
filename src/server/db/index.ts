@@ -606,6 +606,22 @@ export class PacearrDatabase {
     this.setSetting("plex", { ...settings, token: encryptCredential(this.db, "plex", "global", settings.token) });
   }
 
+  repairPlexConnectionToken(
+    expected: Pick<PlexSettingsInput, "serverUrl" | "machineIdentifier">,
+    machineIdentifier: string,
+    token: string,
+  ): boolean {
+    return this.db.transaction(() => {
+      const settings = this.getSetting<PlexSettingsInput>("plex");
+      if (!settings || settings.serverUrl !== expected.serverUrl ||
+          settings.machineIdentifier !== expected.machineIdentifier || this.getPlexOwnerToken() !== token) {
+        return false;
+      }
+      this.savePlexSettings({ ...settings, machineIdentifier, token });
+      return true;
+    })();
+  }
+
   getSonarrSettings(): SonarrSettings | null {
     const settings = this.getSetting<SonarrSettings>("sonarr");
     if (!settings?.baseUrl) return null;
