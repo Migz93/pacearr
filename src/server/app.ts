@@ -154,13 +154,21 @@ function readPreviousConnection<T>(read: () => T): T | null {
   }
 }
 
+function buildManualPlexUrl(host: unknown, port: unknown, useSsl: unknown): string {
+  const hostname = typeof host === "string" ? host.trim() : "";
+  if (!hostname || /[\s/\\?#@%]/.test(hostname) ||
+      typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new IntegrationUrlError("Enter a hostname or IP address and a whole-number port from 1 to 65535.");
+  }
+  const authority = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  return buildIntegrationUrl(`${useSsl ? "https" : "http"}://${authority}:${port}`, "").origin;
+}
+
 function buildPlexSettingsFromPayload(token: string, payload: PlexConfigPayload | { serverUrl?: string; machineIdentifier?: string }) {
   if ("mode" in payload && payload.mode === "manual") {
-    const hostname = requiredString(payload.hostname, "hostname");
-    const port = Math.min(65535, Math.max(1, Math.floor(Number(payload.port) || 32400)));
-    const protocol = payload.useSsl ? "https" : "http";
+    const serverUrl = buildManualPlexUrl(payload.hostname, payload.port, payload.useSsl);
     return {
-      serverUrl: `${protocol}://${hostname}:${port}`,
+      serverUrl,
       machineIdentifier: "",
       token,
     };
@@ -388,10 +396,15 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ ok: true, plex: db.getPlexSettingsView(), users: await services.listUsers() });
   }));
 
-  app.post("/api/settings/plex/repair", requireAuth, asyncRoute(async (_req, res) => {
+  app.post("/api/settings/plex/repair", requireAuth, asyncRoute(async (req, res) => {
     const connection = db.getPlexSettingsView();
     if (!connection?.serverUrl) {
       res.status(400).json({ error: "Save a Plex server connection in Settings first." });
+      return;
+    }
+    const expected = req.body as Pick<typeof connection, "serverUrl" | "machineIdentifier"> | undefined;
+    if (expected?.serverUrl !== connection.serverUrl || expected.machineIdentifier !== (connection.machineIdentifier ?? "")) {
+      res.status(409).json({ error: "The saved Plex server has changed. Reload Settings and try again." });
       return;
     }
 

@@ -131,8 +131,9 @@ test("credential editors recover without exposing credentials in connection resu
   const malformed = "paenc:v1:damaged";
   const secretValues = [ownerToken, expiredServerToken, sonarrKey, tautulliKey, upstreamAccess, upstreamRefresh, malformed];
   const owner = { plexId: "owner", username: "owner", displayName: "Owner", email: null, avatarUrl: null, plexToken: ownerToken };
+  const savedPlexServer = { serverUrl: "https://plex.example", machineIdentifier: "server-id" };
   db.savePlexOwner(owner);
-  db.savePlexSettings({ serverUrl: "https://plex.example", machineIdentifier: "server-id", token: ownerToken });
+  db.savePlexSettings({ ...savedPlexServer, token: ownerToken });
   db.saveSonarrSettings({ baseUrl: "https://sonarr.example", apiKey: sonarrKey });
   db.saveTautulliSettings({ enabled: true, baseUrl: "https://tautulli.example", apiKey: tautulliKey });
   const readStoredPlex = raw.prepare("SELECT value FROM settings WHERE key = 'plex'").pluck();
@@ -210,7 +211,7 @@ test("credential editors recover without exposing credentials in connection resu
     assert.equal(settings.sonarr.apiKeyConfigured, false);
     assert.equal(settings.tautulli.apiKeyConfigured, false);
     assert.equal((await request("/api/auth/session")).authenticated, true, "damaged owner token does not invalidate the session");
-    assert.match((await request("/api/settings/plex/repair", {}, 400)).error, /Sign in to Plex again/);
+    assert.match((await request("/api/settings/plex/repair", savedPlexServer, 400)).error, /Sign in to Plex again/);
     assert.match((await request("/api/settings/sonarr/test", { baseUrl: "https://sonarr.example" }, 500)).error, /could not be decrypted/);
 
     assert.match((await request("/api/settings/tautulli", { enabled: false, baseUrl: `https://tautulli.example?apikey=${tautulliKey}` }, 400)).error, /without credentials/);
@@ -226,7 +227,15 @@ test("credential editors recover without exposing credentials in connection resu
     const sonarr = { baseUrl: "https://sonarr.example", apiKey: sonarrKey };
     const tautulli = { enabled: true, baseUrl: "https://tautulli.example", apiKey: tautulliKey };
     assert.deepEqual(await request("/api/settings/plex/test", plex), { ok: true, message: "Connected to Plex." });
-    assert.equal((await request("/api/settings/plex/repair", {})).plex.tokenConfigured, true);
+    const manual = { mode: "manual", hostname: "plex.example", port: 32400, useSsl: false };
+    for (const invalid of [{ hostname: "plex.example/pms" }, { port: 65536 }, { port: 32400.5 }]) {
+      assert.match((await request("/api/settings/plex/test", { ...manual, ...invalid }, 400)).error, /whole-number port/);
+    }
+    assert.equal((await request("/api/settings/plex/test", { ...manual, hostname: "::1" })).ok, true);
+    const beforeStaleRepair = readStoredPlex.get();
+    assert.match((await request("/api/settings/plex/repair", { ...savedPlexServer, machineIdentifier: "old-server" }, 409)).error, /server has changed/);
+    assert.equal(readStoredPlex.get(), beforeStaleRepair);
+    assert.equal((await request("/api/settings/plex/repair", savedPlexServer)).plex.tokenConfigured, true);
     assert.equal(db.getPlexSettings()?.token, ownerToken);
     assert.equal(restartMonitorCalls, 1);
 
@@ -234,15 +243,15 @@ test("credential editors recover without exposing credentials in connection resu
     assert.equal((await request("/api/settings")).plex.tokenConfigured, true);
     const expiredConnection = readStoredPlex.get();
     rejectLibraryAccess = true;
-    assert.equal((await request("/api/settings/plex/repair", {}, 400)).error, "Plex returned HTTP 401.");
+    assert.equal((await request("/api/settings/plex/repair", savedPlexServer, 400)).error, "Plex returned HTTP 401.");
     assert.equal(readStoredPlex.get(), expiredConnection);
     rejectLibraryAccess = false;
     repairServerId = "different-server";
-    assert.match((await request("/api/settings/plex/repair", {}, 400)).error, /identity could not be verified/);
+    assert.match((await request("/api/settings/plex/repair", savedPlexServer, 400)).error, /identity could not be verified/);
     assert.equal(readStoredPlex.get(), expiredConnection);
     assert.equal(restartMonitorCalls, 1);
     repairServerId = "server-id";
-    assert.equal((await request("/api/settings/plex/repair", {})).plex.tokenConfigured, true);
+    assert.equal((await request("/api/settings/plex/repair", savedPlexServer)).plex.tokenConfigured, true);
     assert.equal(db.getPlexSettings()?.token, ownerToken);
     assert.equal(restartMonitorCalls, 2);
 
