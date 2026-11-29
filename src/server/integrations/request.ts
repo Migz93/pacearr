@@ -1,3 +1,5 @@
+export class IntegrationUrlError extends Error {}
+
 /**
  * Builds URLs for administrator-configured integrations. Credentials must only ever be
  * sent to an explicit HTTP(S) origin, rather than accepting URL schemes or embedded
@@ -8,17 +10,17 @@ export function buildIntegrationUrl(baseUrl: string, pathname: string): URL {
   try {
     base = new URL(baseUrl);
   } catch {
-    throw new Error("Integration URL must be a valid HTTP(S) URL.");
+    throw new IntegrationUrlError("Integration URL must be a valid HTTP(S) URL.");
   }
   if ((base.protocol !== "http:" && base.protocol !== "https:") || base.username || base.password || base.search || base.hash) {
-    throw new Error("Integration URL must be an HTTP(S) URL without credentials, query parameters, or fragments.");
+    throw new IntegrationUrlError("Integration URL must be an HTTP(S) URL without credentials, query parameters, or fragments.");
   }
   const trimmedPath = pathname.trim();
-  if (trimmedPath.startsWith("//")) throw new Error("Integration request path must be relative.");
+  if (trimmedPath.startsWith("//")) throw new IntegrationUrlError("Integration request path must be relative.");
   const relativePath = trimmedPath.replace(/^\/+/, "");
-  if (/^[a-z][a-z\d+.-]*:/i.test(relativePath)) throw new Error("Integration request path must be relative.");
+  if (/^[a-z][a-z\d+.-]*:/i.test(relativePath)) throw new IntegrationUrlError("Integration request path must be relative.");
   const url = new URL(relativePath, base.href.endsWith("/") ? base : `${base}/`);
-  if (url.origin !== base.origin) throw new Error("Integration request path must remain on the configured origin.");
+  if (url.origin !== base.origin) throw new IntegrationUrlError("Integration request path must remain on the configured origin.");
   return url;
 }
 
@@ -61,4 +63,11 @@ export function formatIntegrationError(error: unknown): string {
     current = current instanceof Error ? current.cause : undefined;
   } while (current !== undefined && !seen.has(current));
   return messages.join(" <- ");
+}
+
+/** An upstream response or parser error can quote a request credential. */
+export async function readIntegrationJson<T>(response: Response, integration: string): Promise<T> {
+  return response.json().catch(() => {
+    throw new Error(`${integration} returned invalid JSON.`);
+  }) as Promise<T>;
 }

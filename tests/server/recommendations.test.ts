@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import Database from "better-sqlite3";
 import test from "node:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -1640,7 +1641,7 @@ test("recommendation refresh skips a Sonarr failure and logs it without losing o
     assert.ok(skipped);
     assert.equal((skipped.meta as { seriesId: number }).seriesId, 1000);
     assert.equal((skipped.meta as { title: string }).title, "Broken Episode File Reference");
-    assert.match((skipped.meta as { error: string }).error, /EpisodeFile with ID 258557 does not exist/);
+    assert.equal((skipped.meta as { error: string }).error, "Sonarr returned HTTP 404.");
   } finally {
     restoreFetch();
     cleanup();
@@ -2250,6 +2251,55 @@ test("A deleted series keeps its enrolment and artwork backup until Plex artwork
     assert.equal(existsSync(originalPosterPath), false);
   } finally {
     rmSync(backupDir, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test("unreadable Tautulli credentials leave its history and cleanup guard intact while Plex imports", async () => {
+  const { db, services, dir, cleanup } = createHarness();
+  const raw = new Database(path.join(dir, "pacearr.db"));
+  const plexXml = '<MediaContainer><Video type="episode" historyKey="41" grandparentTitle="Fixture" parentIndex="1" index="1" viewedAt="1700000000" /></MediaContainer>';
+  const requests: Array<{ method: string; pathname: string; search?: string }> = [];
+  const restoreFetch = installFetchStub({ plexHistoryXml: plexXml, requests });
+  try {
+    db.savePlexSettings({ serverUrl: "https://plex.example", machineIdentifier: "server", token: "fixture-plex" });
+    const existing = db.insertWatchEvent({
+      source: "tautulli", sourceConnection: "old-tautulli", sourceEventId: "old-event",
+      userId: null, plexAccountId: null, username: null, sonarrSeriesId: null, showTitle: "Old Tautulli show",
+      seasonNumber: 1, episodeNumber: 1, watchedAt: "2024-01-01T00:00:00.000Z", rawPayload: {},
+    });
+    assert.ok(existing.inserted);
+    const syncState = db.getHistorySyncState();
+    syncState.tautulli = { cursor: "2024-01-01T00:00:00.000Z", backfillComplete: true, connection: "old-tautulli" };
+    db.saveHistorySyncState(syncState);
+    const setTautulli = (enabled: boolean, baseUrl: string) => {
+      db.saveTautulliSettings({ enabled, baseUrl });
+      raw.prepare("UPDATE settings SET value = json_set(value, '$.apiKey', 'paenc:v1:damaged') WHERE key = 'tautulli'").run();
+    };
+
+    setTautulli(false, "https://tautulli.example");
+    assert.equal((await services.importHistory()).ok, true);
+    setTautulli(true, "");
+    assert.equal((await services.importHistory()).ok, true);
+    assert.equal((await services.checkTautulliActiveSessions()).ok, true);
+
+    setTautulli(true, "https://tautulli.example");
+    const result = await services.importHistory();
+    assert.equal(result.ok, false);
+    assert.match(result.errors?.join(" ") ?? "", /could not be decrypted/);
+    assert.equal(result.fetched, 1, "Plex still completes");
+    assert.equal(db.getLatestWatchEventAt("tautulli", "old-tautulli"), "2024-01-01T00:00:00.000Z");
+    assert.deepEqual(db.getHistorySyncState().tautulli, syncState.tautulli);
+    assert.ok(requests.every((request) => request.pathname !== "/api/v2"));
+
+    const show = db.upsertRollingShow({ id: 55, title: "Protected", seasons: [] });
+    db.markRollingShowAwaitingHistory(show.id);
+    const guards = db.listRollingShowsAwaitingHistory();
+    assert.equal((await services.reconcileFullHistory()).ok, false);
+    assert.deepEqual(db.listRollingShowsAwaitingHistory(), guards);
+  } finally {
+    restoreFetch();
+    raw.close();
     cleanup();
   }
 });

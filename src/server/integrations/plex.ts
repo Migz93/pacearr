@@ -5,7 +5,7 @@ import type { Logger } from "../logger.js";
 import { createProgressLog } from "../progress-log.js";
 import { PLEX_USER_AGENT } from "../version.js";
 import { liveSessionEventId } from "./live-session.js";
-import { buildIntegrationUrl, fetchIntegration, formatIntegrationError, IntegrationHttpError } from "./request.js";
+import { IntegrationUrlError, buildIntegrationUrl, fetchIntegration, formatIntegrationError, IntegrationHttpError, readIntegrationJson } from "./request.js";
 
 const PLEX_TV_ACCOUNT_URL = "https://plex.tv/users/account.json";
 const PLEX_TV_RESOURCES_URL = "https://plex.tv/api/v2/resources";
@@ -142,8 +142,11 @@ export class PlexIntegration {
     const url = this.buildServerUrl(pathname);
     url.searchParams.set("X-Plex-Token", this.settings.token);
     const response = await fetchIntegration(url, { headers: { "User-Agent": PLEX_USER_AGENT, Accept: "application/xml" } }, timeoutMs);
-    if (!response.ok) throw new IntegrationHttpError(`Plex ${response.status} ${response.statusText}`, response.status);
-    return parseStringPromise(await response.text(), { explicitArray: false, mergeAttrs: false });
+    if (!response.ok) throw new IntegrationHttpError(`Plex returned HTTP ${response.status}.`, response.status);
+    const body = await response.text().catch(() => { throw new Error("Could not read the Plex response."); });
+    return parseStringPromise(body, { explicitArray: false, mergeAttrs: false }).catch(() => {
+      throw new Error("Plex returned invalid XML.");
+    });
   }
 
   private async requestServer(pathname: string, options: RequestInit = {}): Promise<Response> {
@@ -153,19 +156,26 @@ export class PlexIntegration {
       ...options,
       headers: { "User-Agent": PLEX_USER_AGENT, ...(options.headers ?? {}) },
     });
-    if (!response.ok) throw new IntegrationHttpError(`Plex ${response.status} ${response.statusText}`, response.status);
+    if (!response.ok) throw new IntegrationHttpError(`Plex returned HTTP ${response.status}.`, response.status);
     return response;
   }
 
-  async testConnection(): Promise<ConnectionTestResult> {
+  async testConnection({ requireLibraryAccess = false } = {}): Promise<ConnectionTestResult & { machineIdentifier?: string }> {
     try {
       const identity = await this.requestServerXml("/identity");
-      const machineIdentifier = identity?.MediaContainer?.$?.machineIdentifier;
-      this.logger.info("Plex connection test succeeded", { machineIdentifier: machineIdentifier ?? null });
-      return { ok: true, message: `Connected to Plex${machineIdentifier ? ` (${machineIdentifier})` : ""}.` };
+      const value: unknown = identity?.MediaContainer?.$?.machineIdentifier;
+      const machineIdentifier = typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value) && value !== this.settings.token
+        ? value : undefined;
+      if (requireLibraryAccess) {
+        const libraries = await this.requestServerXml("/library/sections");
+        if (libraries?.MediaContainer === undefined) throw new Error("Invalid Plex library response.");
+      }
+      this.logger.info("Plex connection test succeeded");
+      return { ok: true, message: "Connected to Plex.", machineIdentifier };
     } catch (error) {
-      this.logger.warn("Plex connection test failed", { error: formatIntegrationError(error) });
-      return { ok: false, message: formatIntegrationError(error) };
+      const message = error instanceof IntegrationHttpError || error instanceof IntegrationUrlError ? error.message : "Could not connect to Plex. Check the server address and credential.";
+      this.logger.warn("Plex connection test failed", { error: message });
+      return { ok: false, message };
     }
   }
 
@@ -186,7 +196,7 @@ export class PlexIntegration {
           Accept: "application/xml",
         },
       });
-      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+      if (!response.ok) throw new Error(`Plex returned HTTP ${response.status}.`);
       const parsed = await parseStringPromise(await response.text(), { explicitArray: false });
       for (const userNode of toArray(parsed?.MediaContainer?.User)) {
         const u = attr(userNode);
@@ -417,18 +427,22 @@ export class PlexIntegration {
   static async fetchAccountByToken(token: string) {
     const response = await fetchIntegration(new URL(PLEX_TV_ACCOUNT_URL), {
       headers: { "User-Agent": PLEX_USER_AGENT, "X-Plex-Token": token, Accept: "application/json" },
-    });
-    if (!response.ok) throw new Error(`Plex account fetch failed: ${response.status} ${response.statusText}`);
-    const json = await response.json() as { user?: { id?: number | string; username?: string; email?: string; title?: string; thumb?: string } };
+    }).catch(() => { throw new Error("Could not reach Plex to sign in."); });
+    if (!response.ok) throw new Error(`Plex sign-in returned HTTP ${response.status}.`);
+    const json = await readIntegrationJson<{ user?: { id?: number | string; username?: string; email?: string; title?: string; thumb?: string } }>(response, "Plex");
     const user = json.user;
-    if (!user?.id) throw new Error("Plex account response did not include a user ID.");
+    if (!user?.id || (typeof user.id !== "number" && typeof user.id !== "string") || user.id === token) {
+      throw new Error("Plex account response did not include a valid user ID.");
+    }
+    const identityText = (value: unknown) => typeof value === "string" && value !== token ? value : undefined;
+    const username = identityText(user.username) ?? String(user.id);
     return {
       plexId: String(user.id),
       plexToken: token,
-      username: user.username ?? String(user.id),
-      displayName: user.title ?? user.username ?? String(user.id),
-      email: user.email ?? null,
-      avatarUrl: user.thumb ?? null,
+      username,
+      displayName: identityText(user.title) ?? username,
+      email: identityText(user.email) ?? null,
+      avatarUrl: identityText(user.thumb) ?? null,
     };
   }
 
@@ -442,7 +456,7 @@ export class PlexIntegration {
         "X-Plex-Product": "Pacearr",
       },
     });
-    if (!response.ok) throw new Error(`Plex token ping failed: ${response.status} ${response.statusText}`);
+    if (!response.ok) throw new Error(`Plex token check returned HTTP ${response.status}.`);
   }
 
   static async discoverServers(token: string): Promise<Array<{ name: string; machineIdentifier: string; connections: Array<{ uri: string; local: boolean }> }>> {
@@ -457,15 +471,28 @@ export class PlexIntegration {
         "X-Plex-Client-Identifier": "pacearr-server",
         "X-Plex-Product": "Pacearr",
       },
-    });
-    if (!response.ok) throw new Error(`Failed to discover Plex servers: ${response.status} ${response.statusText}`);
-    const resources = await response.json() as Array<{ name: string; clientIdentifier: string; provides: string; owned: boolean; connections: Array<{ uri: string; local: boolean }> }>;
+    }).catch(() => { throw new Error("Could not reach Plex to discover servers."); });
+    if (!response.ok) throw new Error(`Plex discovery returned HTTP ${response.status}.`);
+    const resources = await readIntegrationJson<Array<{ name: string; clientIdentifier: string; provides: string; owned: boolean; connections: Array<{ uri: string; local: boolean }> }>>(response, "Plex");
+    if (!Array.isArray(resources)) throw new Error("Plex returned an invalid server list.");
     return resources
-      .filter((resource) => resource.owned && resource.provides.includes("server"))
+      .filter((resource) => resource?.owned === true && typeof resource.provides === "string" && resource.provides.includes("server")
+        && typeof resource.name === "string" && resource.name !== token && typeof resource.clientIdentifier === "string"
+        && resource.clientIdentifier !== token && Array.isArray(resource.connections))
       .map((resource) => ({
         name: resource.name,
         machineIdentifier: resource.clientIdentifier,
-        connections: resource.connections.map((connection) => ({ uri: connection.uri, local: connection.local })),
+        connections: resource.connections
+          .filter((connection) => {
+            if (typeof connection?.uri !== "string" || typeof connection.local !== "boolean") return false;
+            try {
+              buildPlexServerUrl(connection.uri, "");
+              return true;
+            } catch {
+              return false;
+            }
+          })
+          .map(({ uri, local }) => ({ uri, local })),
       }));
   }
 }

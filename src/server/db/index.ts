@@ -33,6 +33,7 @@ import { actionsInCategory, type HistoryCategory } from "../../shared/history.js
 import type { RuntimeConfig } from "../config.js";
 import { createSecret, hashSessionId } from "../auth.js";
 import type { Logger } from "../logger.js";
+import { CredentialStorageError, decryptCredential, encryptCredential, readCredentialKey } from "../security/credentials.js";
 import { runMigrations } from "./migrations.js";
 
 const now = () => new Date().toISOString();
@@ -273,11 +274,17 @@ export class PacearrDatabase {
 
   constructor(config: RuntimeConfig, logger?: Logger) {
     this.db = new Database(path.join(config.dataDir, "pacearr.db"));
-    this.db.pragma("journal_mode = WAL");
-    this.db.pragma("foreign_keys = ON");
     this.logger = logger;
-    runMigrations(this.db, logger);
-    this.seedDefaults();
+    try {
+      this.db.pragma("journal_mode = WAL");
+      this.db.pragma("foreign_keys = ON");
+      runMigrations(this.db, logger);
+      readCredentialKey(this.db);
+      this.seedDefaults();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   transaction<T>(work: () => T): T {
@@ -548,40 +555,93 @@ export class PacearrDatabase {
     this.setSetting("historySync", state);
   }
 
-  getPlexOwner(): PlexOwnerRecord | null {
-    return this.getSetting<PlexOwnerRecord>("plexOwner");
+  getPlexOwnerIdentity(): SessionUser | null {
+    const owner = this.getSetting<PlexOwnerRecord>("plexOwner");
+    if (!owner) return null;
+    return {
+      plexId: owner.plexId,
+      username: owner.username,
+      displayName: owner.displayName,
+      email: owner.email,
+      avatarUrl: owner.avatarUrl,
+    };
+  }
+
+  getPlexOwnerToken(): string {
+    const owner = this.getSetting<PlexOwnerRecord>("plexOwner");
+    if (!owner) return "";
+    try {
+      return decryptCredential(this.db, "plexOwner", owner.plexId, owner.plexToken ?? "");
+    } catch (error) {
+      if (!(error instanceof CredentialStorageError)) throw error;
+      throw new CredentialStorageError("The saved Plex owner credential could not be decrypted. Sign in to Plex again to replace it.");
+    }
   }
 
   savePlexOwner(owner: PlexOwnerRecord): void {
-    this.setSetting("plexOwner", owner);
+    this.setSetting("plexOwner", { ...owner, plexToken: encryptCredential(this.db, "plexOwner", owner.plexId, owner.plexToken) });
+  }
+
+  hasPlexConnection(): boolean {
+    return Boolean(this.getSetting<PlexSettingsInput>("plex")?.serverUrl);
   }
 
   getPlexSettings(): PlexSettingsInput | null {
-    return this.getSetting<PlexSettingsInput>("plex");
+    const settings = this.getSetting<PlexSettingsInput>("plex");
+    if (!settings?.serverUrl) return null;
+    return { ...settings, token: decryptCredential(this.db, "plex", "global", settings.token ?? "") };
   }
 
   getPlexSettingsView(): PlexSettingsView | null {
-    const settings = this.getPlexSettings();
+    const settings = this.getSetting<PlexSettingsInput>("plex");
     if (!settings) return null;
     return {
       serverUrl: settings.serverUrl,
       machineIdentifier: settings.machineIdentifier,
-      tokenConfigured: Boolean(settings.token),
+      tokenConfigured: Boolean(settings.serverUrl) && this.credentialConfigured(() => this.getPlexSettings()?.token),
     };
   }
 
   savePlexSettings(settings: PlexSettingsInput): void {
-    this.setSetting("plex", settings);
+    this.setSetting("plex", { ...settings, token: encryptCredential(this.db, "plex", "global", settings.token) });
+  }
+
+  repairPlexConnectionToken(
+    expected: Pick<PlexSettingsInput, "serverUrl" | "machineIdentifier">,
+    machineIdentifier: string,
+    token: string,
+  ): boolean {
+    return this.db.transaction(() => {
+      const settings = this.getSetting<PlexSettingsInput>("plex");
+      if (!settings || settings.serverUrl !== expected.serverUrl ||
+          settings.machineIdentifier !== expected.machineIdentifier || this.getPlexOwnerToken() !== token) {
+        return false;
+      }
+      this.savePlexSettings({ ...settings, machineIdentifier, token });
+      return true;
+    })();
   }
 
   getSonarrSettings(): SonarrSettings | null {
-    return this.getSetting<SonarrSettings>("sonarr");
+    const settings = this.getSetting<SonarrSettings>("sonarr");
+    if (!settings?.baseUrl) return null;
+    return { ...settings, apiKey: decryptCredential(this.db, "sonarr", "global", settings.apiKey ?? "") };
   }
 
   getSonarrSettingsView(): SonarrSettingsView | null {
-    const settings = this.getSonarrSettings();
+    const settings = this.getSetting<SonarrSettings>("sonarr");
     if (!settings) return null;
-    return { baseUrl: settings.baseUrl, apiKeyConfigured: Boolean(settings.apiKey) };
+    return { baseUrl: settings.baseUrl, apiKeyConfigured: Boolean(settings.baseUrl) && this.credentialConfigured(() => this.getSonarrSettings()?.apiKey) };
+  }
+
+  private credentialConfigured(read: () => string | undefined): boolean {
+    try {
+      return Boolean(read());
+    } catch (error) {
+      if (!(error instanceof CredentialStorageError)) throw error;
+      // A damaged credential must never prevent Settings from opening.
+      return false;
+    }
   }
 
   getSonarrTagImportToken(): string {
@@ -594,12 +654,12 @@ export class PacearrDatabase {
 
   saveSonarrSettings(settings: SonarrSettings): void {
     this.transaction(() => {
-      this.setSetting("sonarr", settings);
+      this.setSetting("sonarr", { ...settings, apiKey: encryptCredential(this.db, "sonarr", "global", settings.apiKey) });
       this.setSetting("sonarrTagImportToken", randomUUID());
     });
   }
 
-  getTautulliSettings(): TautulliSettings {
+  private getStoredTautulliSettings(): TautulliSettings {
     return {
       enabled: false,
       baseUrl: "",
@@ -608,13 +668,31 @@ export class PacearrDatabase {
     };
   }
 
-  getTautulliSettingsView(): TautulliSettingsView {
-    const settings = this.getTautulliSettings();
-    return { enabled: settings.enabled, baseUrl: settings.baseUrl, apiKeyConfigured: Boolean(settings.apiKey) };
+  getTautulliSettings(): TautulliSettings {
+    const { enabled, baseUrl, apiKey } = this.getStoredTautulliSettings();
+    return { enabled, baseUrl, apiKey: enabled && baseUrl ? decryptCredential(this.db, "tautulli", "global", apiKey ?? "") : "" };
   }
 
-  saveTautulliSettings(settings: TautulliSettings): void {
-    this.setSetting("tautulli", settings);
+  getTautulliApiKey(): string {
+    return decryptCredential(this.db, "tautulli", "global", this.getStoredTautulliSettings().apiKey ?? "");
+  }
+
+  getTautulliSettingsView(): TautulliSettingsView {
+    const { enabled, baseUrl } = this.getStoredTautulliSettings();
+    return { enabled, baseUrl, apiKeyConfigured: this.credentialConfigured(() => this.getTautulliApiKey()) };
+  }
+
+  hasTautulliConnection(): boolean {
+    const { enabled, baseUrl, apiKey } = this.getStoredTautulliSettings();
+    return Boolean(enabled && baseUrl && apiKey);
+  }
+
+  saveTautulliSettings(settings: Omit<TautulliSettings, "apiKey"> & { apiKey?: string }): void {
+    // Disabling or editing the URL alone need not read the existing key.
+    const apiKey = settings.apiKey === undefined
+      ? this.getStoredTautulliSettings().apiKey
+      : encryptCredential(this.db, "tautulli", "global", settings.apiKey);
+    this.setSetting("tautulli", { ...settings, apiKey });
   }
 
   createSession(id: string, plexId: string, expiresAt: string): void {
@@ -624,7 +702,7 @@ export class PacearrDatabase {
   getSession(id: string): SessionUser | null {
     const row = this.db.prepare("SELECT plex_id FROM sessions WHERE id = ? AND expires_at > ?").get(hashSessionId(id), now()) as { plex_id: string } | undefined;
     if (!row) return null;
-    const owner = this.getPlexOwner();
+    const owner = this.getPlexOwnerIdentity();
     if (!owner || owner.plexId !== row.plex_id) return null;
     // User discovery also caches the owner's avatar. Prefer that value so
     // sessions created before this cache behavior still render an avatar.
@@ -645,8 +723,8 @@ export class PacearrDatabase {
   getBootstrapStatus(hasActiveSession: boolean) {
     const app = this.getAppSettings();
     return {
-      hasOwner: Boolean(this.getPlexOwner()),
-      configurationValid: Boolean(this.getPlexSettings() && this.getSonarrSettings()),
+      hasOwner: Boolean(this.getPlexOwnerIdentity()),
+      configurationValid: this.hasPlexConnection() && Boolean(this.getSetting<SonarrSettings>("sonarr")?.baseUrl),
       onboardingComplete: app.onboardingComplete,
       hasActiveSession,
     };

@@ -94,3 +94,28 @@ lines:
 ```bash
 docker buildx imagetools inspect node:22-trixie-slim
 ```
+
+
+## Credential backup and restore
+
+Use a consistent SQLite snapshot, such as one produced by SQLite's backup API
+or `VACUUM INTO`. For a filesystem copy, stop Pacearr and verify the WAL has
+been checkpointed before copying the database. Copying the main file alone
+while Pacearr is writing can miss committed changes. A consistent snapshot
+contains both the encrypted credentials and their key and remains sensitive.
+Restoring it requires no separate key file or environment variable.
+
+Migration 30 encrypts stored integration credentials in one transaction.
+SQLite secure-delete reduces plaintext remnants in pages rewritten during the
+migration. Older WAL frames, filesystem snapshots and pre-upgrade backups
+can still contain plaintext. Protect them under your normal retention policy.
+
+A build that predates migration 30 cannot interpret the encrypted settings.
+To roll back, stop Pacearr and restore a compatible pre-upgrade database before
+starting the older build. This reverts changes made since that snapshot.
+Restore a complete consistent snapshot if the key is missing. If a single
+credential is unreadable, replace it from Settings. Sign in again if the Plex
+account token is unreadable or has expired. If the saved Plex server token
+stops working, select **Save Plex connection again** in Plex Settings.
+Pacearr verifies the replacement token against the saved server before
+updating the connection.

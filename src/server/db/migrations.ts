@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type Database from "better-sqlite3";
+import { createCredentialKey, credentialFields, encryptCredential, CredentialStorageError, type CredentialSetting } from "../security/credentials.js";
 import type { Logger } from "../logger.js";
 import { plexHistoryConnection, tautulliHistoryConnection } from "../history-sync.js";
 
@@ -629,11 +630,50 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 30,
+    up(db) {
+      createCredentialKey(db);
+      const previousSecureDelete = db.pragma("secure_delete", { simple: true }) as number;
+      // Reduce plaintext remnants in rewritten SQLite pages. Old WAL frames and
+      // backups can still contain plaintext.
+      db.pragma("secure_delete = ON");
+      try {
+        const read = db.prepare("SELECT value FROM settings WHERE key = ?");
+        const update = db.prepare("UPDATE settings SET value = ? WHERE key = ?");
+        for (const setting of Object.keys(credentialFields) as CredentialSetting[]) {
+          const row = read.get(setting) as { value: string } | undefined;
+          if (!row) continue;
+          let value: Record<string, unknown>;
+          try {
+            value = JSON.parse(row.value);
+          } catch {
+            throw new CredentialStorageError("An integration setting is invalid. Restore a compatible database backup.");
+          }
+          if (!value || typeof value !== "object" || Array.isArray(value)) {
+            throw new CredentialStorageError("An integration setting is invalid. Restore a compatible database backup.");
+          }
+          const field = credentialFields[setting];
+          const plaintext = value[field];
+          if (plaintext === undefined || plaintext === null || plaintext === "") continue;
+          const owner = setting === "plexOwner" ? value.plexId : "global";
+          if (typeof plaintext !== "string" || typeof owner !== "string" || !owner) {
+            throw new CredentialStorageError("An integration credential record is invalid. Restore a compatible database backup.");
+          }
+          value[field] = encryptCredential(db, setting, owner, plaintext);
+          update.run(JSON.stringify(value), setting);
+        }
+      } finally {
+        db.pragma(`secure_delete = ${previousSecureDelete}`);
+      }
+    },
+  },
 ];
 
 export function runMigrations(db: Database.Database, logger?: Logger, targetVersion?: number): void {
   let currentVersion = db.pragma("user_version", { simple: true }) as number;
   const latestVersion = migrations[migrations.length - 1]?.version ?? 0;
+  if (currentVersion > latestVersion) throw new Error("This database requires a newer Pacearr build.");
   const finalVersion = Math.min(targetVersion ?? latestVersion, latestVersion);
   if (currentVersion >= finalVersion) return;
 

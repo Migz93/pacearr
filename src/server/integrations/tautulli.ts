@@ -2,7 +2,7 @@ import type { ConnectionTestResult, TautulliSettings } from "../../shared/types.
 import type { Logger } from "../logger.js";
 import { createProgressLog, type ProgressLog } from "../progress-log.js";
 import { liveSessionEventId } from "./live-session.js";
-import { buildIntegrationUrl, fetchIntegration, formatIntegrationError } from "./request.js";
+import { IntegrationUrlError, buildIntegrationUrl, fetchIntegration, readIntegrationJson } from "./request.js";
 
 export interface TautulliEpisodeRecord {
   referenceId: string;
@@ -60,26 +60,36 @@ export class TautulliIntegration {
   }
 
   private async command<T>(cmd: string, params: Record<string, string | number | undefined> = {}, timeoutMs?: number): Promise<T> {
-    const response = await fetchIntegration(this.buildUrl({ cmd, ...params }), {}, timeoutMs);
-    if (!response.ok) {
-      // Tautulli reports command errors as a 400 whose body carries the reason; keep it
-      // so callers can tell those apart.
-      const detail = await response.json().then((body: { response?: { message?: string } }) => body?.response?.message, () => undefined);
-      throw new TautulliHttpError(`Tautulli ${response.status} ${response.statusText}${detail ? `: ${detail}` : ""}`, response.status);
+    const response = await fetchIntegration(this.buildUrl({ cmd, ...params }), {}, timeoutMs)
+      .catch(() => { throw new Error("Could not reach Tautulli."); });
+    // Older versions report a command error with HTTP 200. Only these two
+    // statuses can carry Tautulli's ambiguous missing-metadata response.
+    const body = response.ok || (cmd === "get_metadata" && response.status === 400)
+      ? await readIntegrationJson<{ response?: { result?: string; message?: string; data?: T } }>(response, "Tautulli")
+      : undefined;
+    const detail = body?.response?.message;
+    if (cmd === "get_metadata" && (response.status === 400 || body?.response?.result === "error")
+      && typeof detail === "string" && /unable to retrieve metadata/i.test(detail)) {
+      throw new TautulliMetadataUnavailableError("Tautulli could not retrieve metadata.");
     }
-    const body = await response.json() as { response?: { result?: string; message?: string; data?: T } };
-    if (body.response?.result === "error") throw new Error(body.response.message || "Tautulli API error");
-    return body.response?.data as T;
+    if (!response.ok) {
+      if (!body) await response.body?.cancel().catch(() => {});
+      throw new TautulliHttpError(`Tautulli returned HTTP ${response.status}.`, response.status);
+    }
+    if (body?.response?.result === "error") throw new Error("Tautulli reported a command error.");
+    return body?.response?.data as T;
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
     try {
       const data = await this.command<{ tautulli_version?: string }>("get_server_info");
-      this.logger.info("Tautulli connection test succeeded", { version: data?.tautulli_version ?? null });
-      return { ok: true, message: `Connected to Tautulli${data?.tautulli_version ? ` ${data.tautulli_version}` : ""}.` };
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Tautulli returned an invalid status.");
+      this.logger.info("Tautulli connection test succeeded");
+      return { ok: true, message: "Connected to Tautulli." };
     } catch (error) {
-      this.logger.warn("Tautulli connection test failed", { error: formatIntegrationError(error) });
-      return { ok: false, message: formatIntegrationError(error) };
+      const message = error instanceof TautulliHttpError || error instanceof IntegrationUrlError ? error.message : "Could not connect to Tautulli. Check the server address and API key.";
+      this.logger.warn("Tautulli connection test failed", { error: message });
+      return { ok: false, message };
     }
   }
 
@@ -106,13 +116,7 @@ export class TautulliIntegration {
 
   /** Throws TautulliMetadataUnavailableError when Tautulli could not read the item from Plex. */
   async getShowGuids(ratingKey: string): Promise<ExternalIds> {
-    const metadata = await this.command<any>("get_metadata", { rating_key: ratingKey }).catch((error: unknown) => {
-      // Only Tautulli's own command error carries this: a 400, or a 200 with result "error"
-      // from older versions. Any other status is a failed request.
-      const commandError = !(error instanceof TautulliHttpError) || error.status === 400;
-      if (commandError && error instanceof Error && /unable to retrieve metadata/i.test(error.message)) throw new TautulliMetadataUnavailableError(error.message);
-      throw error;
-    });
+    const metadata = await this.command<any>("get_metadata", { rating_key: ratingKey });
     const guids = Array.isArray(metadata?.guids) ? metadata.guids : [];
     let tvdbId: number | null = null;
     let imdbId: string | null = null;
