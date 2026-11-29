@@ -663,7 +663,7 @@ export class PacearrDatabase {
 
   getTautulliSettingsView(): TautulliSettingsView {
     const { enabled, baseUrl } = this.getStoredTautulliSettings();
-    return { enabled, baseUrl, apiKeyConfigured: Boolean(baseUrl) && this.credentialConfigured(() => this.getTautulliApiKey()) };
+    return { enabled, baseUrl, apiKeyConfigured: this.credentialConfigured(() => this.getTautulliApiKey()) };
   }
 
   hasTautulliConnection(): boolean {

@@ -433,7 +433,7 @@ Runs against a temporary SQLite database and an in-memory fake Sonarr that appli
 
 | Test | What it checks |
 |---|---|
-| Credential editors and connection responses | A damaged credential leaves Settings and existing sessions available. Replacement succeeds, and upstream credential fields, HTTP error text and malformed response bodies do not expose secrets to the browser or logs. |
+| Credential editors and connection responses | A damaged credential leaves Settings and existing sessions available. Replacement succeeds, and upstream credential fields, HTTP error text and malformed request and response bodies do not expose secrets to the browser or logs. |
 | Session IDs are hashed before persistence and cannot be used as stored | A database read contains only the SHA-256 session-token hash, not a replayable bearer token |
 | Existing plaintext session IDs are migrated without invalidating their cookie tokens | A version-13 database upgrades its session row to a hash while the original cookie token still resolves its owner |
 | Session signature validation rejects malformed non-ASCII input safely | A visually 64-character but UTF-8-long signature returns false instead of reaching `timingSafeEqual` with mismatched byte lengths |

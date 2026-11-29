@@ -150,7 +150,7 @@ test("credential editors recover without exposing credentials in connection resu
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
   const originalFetch = globalThis.fetch;
-  let mode: "ok" | "fail" | "malformed" = "ok";
+  let mode: "ok" | "fail" | "malformed" | "command-error" = "ok";
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.origin === base) return originalFetch(input, init);
@@ -158,6 +158,7 @@ test("credential editors recover without exposing credentials in connection resu
     const secret = headers.get("X-Plex-Token") ?? headers.get("X-Api-Key") ?? url.searchParams.get("X-Plex-Token") ?? url.searchParams.get("apikey");
     if (mode === "fail") return new Response(`Echoed ${secret} ${upstreamRefresh}`, { status: 401, statusText: `Echoed ${secret}` });
     if (mode === "malformed") return new Response(`{"accessToken":"${upstreamAccess}","refreshToken":"${upstreamRefresh}"`);
+    if (mode === "command-error") return Response.json({ response: { result: "error", message: upstreamRefresh } });
     switch (url.pathname) {
       case "/users/account.json":
         assert.equal(secret, ownerToken);
@@ -203,6 +204,7 @@ test("credential editors recover without exposing credentials in connection resu
     assert.equal((await request("/api/auth/session")).authenticated, true, "damaged owner token does not invalidate the session");
     assert.match((await request("/api/settings/sonarr/test", { baseUrl: "https://sonarr.example" }, 500)).error, /could not be decrypted/);
 
+    assert.match((await request("/api/settings/tautulli", { enabled: false, baseUrl: `https://tautulli.example?apikey=${tautulliKey}` }, 400)).error, /without credentials/);
     await request("/api/settings/tautulli", { enabled: false, baseUrl: "https://tautulli.example" });
     assert.equal(raw.prepare("SELECT json_extract(value, '$.apiKey') FROM settings WHERE key = 'tautulli'").pluck().get(), malformed);
     assert.deepEqual(await request("/api/auth/plex", { authToken: ownerToken }), {
@@ -221,6 +223,13 @@ test("credential editors recover without exposing credentials in connection resu
     assert.deepEqual(await request("/api/settings/sonarr/test", { ...sonarr, apiKey: "" }), { ok: true, message: "Connected to Sonarr." });
     assert.deepEqual(await request("/api/settings/tautulli/test", { ...tautulli, apiKey: "" }), { ok: true, message: "Connected to Tautulli." });
 
+    const disabled = await request("/api/settings/tautulli", { enabled: false, baseUrl: "" });
+    assert.equal(disabled.tautulli.apiKeyConfigured, true, "clearing the URL preserves a usable key");
+    assert.equal((await request("/api/settings")).tautulli.apiKeyConfigured, true);
+    const reenabled = await request("/api/settings/tautulli", { ...tautulli, apiKey: "" });
+    assert.equal(reenabled.tautulli.apiKeyConfigured, true);
+    assert.equal(db.getTautulliSettings().apiKey, tautulliKey);
+
     for (const failure of ["fail", "malformed"] as const) {
       mode = failure;
       assert.equal((await request("/api/auth/plex", { authToken: ownerToken }, 500)).ok, undefined);
@@ -229,6 +238,17 @@ test("credential editors recover without exposing credentials in connection resu
       assert.equal((await request("/api/settings/sonarr", sonarr, 400)).ok, false);
       assert.equal((await request("/api/settings/tautulli/test", tautulli)).ok, false);
     }
+
+    mode = "command-error";
+    assert.equal((await request("/api/settings/tautulli/test", tautulli)).ok, false);
+
+    const invalidRequest = await fetch(base + "/api/auth/plex", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: `{"authToken": ${ownerToken}}`,
+    });
+    assert.equal(invalidRequest.status, 400);
+    assert.deepEqual(await invalidRequest.json(), { error: "Request body must be valid JSON." });
 
     logger.info("Credential metadata fixture", { apiKey: sonarrKey, credentialKey: tautulliKey, detail: malformed });
     assert.deepEqual(logger.getRecentLogs(1)[0]?.meta, { apiKey: "[REDACTED]", credentialKey: "[REDACTED]", detail: "[REDACTED]" });

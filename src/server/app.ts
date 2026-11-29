@@ -8,6 +8,7 @@ import { isHistoryCategory } from "../shared/history.js";
 import { createSessionId, isValidSignature, signedValue } from "./auth.js";
 import type { RuntimeConfig } from "./config.js";
 import { DEFAULT_APP_SETTINGS, MAX_SAFE_RETENTION_DAYS, PacearrDatabase } from "./db/index.js";
+import { buildIntegrationUrl, IntegrationUrlError } from "./integrations/request.js";
 import { PlexIntegration } from "./integrations/plex.js";
 import { SonarrIntegration } from "./integrations/sonarr.js";
 import { CredentialStorageError } from "./security/credentials.js";
@@ -468,6 +469,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     const body = req.body as { enabled?: boolean; baseUrl?: string; apiKey?: string };
     const enabled = Boolean(body.enabled);
     const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+    if (baseUrl) buildIntegrationUrl(baseUrl, "");
     const replacement = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
     const existing = enabled && baseUrl ? readPreviousConnection(() => db.getTautulliSettings()) : null;
     const apiKey = enabled && baseUrl ? replacement || existing?.apiKey || db.getTautulliApiKey() : "";
@@ -955,6 +957,14 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     if (error instanceof CredentialStorageError) {
       logger.warn(error.message);
       res.status(500).json({ error: error.message });
+      return;
+    }
+    if (error instanceof IntegrationUrlError) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    if (error instanceof SyntaxError && "type" in error && error.type === "entity.parse.failed") {
+      res.status(400).json({ error: "Request body must be valid JSON." });
       return;
     }
     const id = crypto.randomUUID();
