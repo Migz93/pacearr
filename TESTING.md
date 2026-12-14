@@ -6,6 +6,15 @@ Pacearr has TypeScript checks, focused server/database tests, production build
 verification, and Docker smoke testing. Server tests run against a temporary
 SQLite database with no external services involved.
 
+## Validation Scope
+
+Run the required checks and choose additional coverage for behavior affected
+by the change, including its impact on existing callers and data. See the
+[independent review loop](AGENTS.md#the-independent-review) for review scope
+and clearance. A quick, directly related cleanup can be included when its
+effect is easy to verify. Briefly report unrelated issues for follow-up so
+validation stays focused on the task.
+
 ## Docker Pull Request Checks
 
 | Workflow check | What it checks |
