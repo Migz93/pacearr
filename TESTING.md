@@ -230,7 +230,13 @@ Runs against a temporary SQLite database. Safe to run any time.
 
 | Test | What it checks |
 |---|---|
-| Shutdown lifecycle | Active jobs drain, pending follow-up callers resolve without triggering new jobs, manual and timer rejection is reported, work spawned by failed parallel requests drains, and signal handling is idempotent, bounded and closes keep-alive connections. |
+| Shutdown lifecycle | Active jobs drain, pending follow-up callers resolve without triggering new jobs, manual and timer rejection is reported, work spawned by failed parallel requests drains, and signal handling is idempotent, bounded and closes keep-alive and abandoned outbound connections. |
+
+### `tests/server/configured-shutdown.test.ts` — Configured runtime shutdown
+
+| Test | What it checks |
+|---|---|
+| Live Plex stream and stalled history response | Boots the normal server entrypoint with disposable Plex/Sonarr settings, waits for the live event stream, completes a manually triggered history job against a mock stalled error response, and verifies graceful exit and closure of both connections. |
 
 ### `tests/server/schedule-interval.test.ts` — Scheduled interval bounds
 

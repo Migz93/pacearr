@@ -143,7 +143,10 @@ export class PlexIntegration {
     const url = this.buildServerUrl(pathname);
     url.searchParams.set("X-Plex-Token", this.settings.token);
     const response = await fetchIntegration(url, { headers: { "User-Agent": PLEX_USER_AGENT, Accept: "application/xml" } }, timeoutMs);
-    if (!response.ok) throw new IntegrationHttpError(`Plex returned HTTP ${response.status}.`, response.status);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new IntegrationHttpError(`Plex returned HTTP ${response.status}.`, response.status);
+    }
     const body = await response.text().catch(() => { throw new Error("Could not read the Plex response."); });
     return parseStringPromise(body, { explicitArray: false, mergeAttrs: false }).catch(() => {
       throw new Error("Plex returned invalid XML.");
@@ -157,7 +160,10 @@ export class PlexIntegration {
       ...options,
       headers: { "User-Agent": PLEX_USER_AGENT, ...(options.headers ?? {}) },
     });
-    if (!response.ok) throw new IntegrationHttpError(`Plex returned HTTP ${response.status}.`, response.status);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new IntegrationHttpError(`Plex returned HTTP ${response.status}.`, response.status);
+    }
     return response;
   }
 
@@ -197,7 +203,10 @@ export class PlexIntegration {
           Accept: "application/xml",
         },
       });
-      if (!response.ok) throw new Error(`Plex returned HTTP ${response.status}.`);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`Plex returned HTTP ${response.status}.`);
+      }
       const parsed = await parseStringPromise(await response.text(), { explicitArray: false });
       for (const userNode of toArray(parsed?.MediaContainer?.User)) {
         const u = attr(userNode);
@@ -406,16 +415,20 @@ export class PlexIntegration {
       response = await this.requestServer(`/photo/:/transcode?${params}`, options);
     }
     const contentType = response.headers.get("content-type") ?? "";
-    if (!contentType.startsWith("image/")) throw new Error("Plex poster download returned a non-image response.");
+    if (!contentType.startsWith("image/")) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("Plex poster download returned a non-image response.");
+    }
     return Buffer.from(await response.arrayBuffer());
   }
 
   async uploadPoster(ratingKey: string, image: Buffer): Promise<void> {
-    await this.requestServer(`/library/metadata/${encodeURIComponent(ratingKey)}/posters`, {
+    const response = await this.requestServer(`/library/metadata/${encodeURIComponent(ratingKey)}/posters`, {
       method: "POST",
       headers: { "Content-Type": "image/jpeg", Accept: "application/xml" },
       body: image as unknown as BodyInit,
     });
+    await response.body?.cancel().catch(() => {});
   }
 
   async getPosterThumb(ratingKey: string): Promise<string> {
@@ -429,7 +442,10 @@ export class PlexIntegration {
     const response = await fetchIntegration(new URL(PLEX_TV_ACCOUNT_URL), {
       headers: { "User-Agent": PLEX_USER_AGENT, "X-Plex-Token": token, Accept: "application/json" },
     }).catch(() => { throw new Error("Could not reach Plex to sign in."); });
-    if (!response.ok) throw new Error(`Plex sign-in returned HTTP ${response.status}.`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Plex sign-in returned HTTP ${response.status}.`);
+    }
     const json = await readIntegrationJson<{ user?: { id?: number | string; username?: string; email?: string; title?: string; thumb?: string } }>(response, "Plex");
     const user = json.user;
     if (!user?.id || (typeof user.id !== "number" && typeof user.id !== "string") || user.id === token) {
@@ -457,6 +473,7 @@ export class PlexIntegration {
         "X-Plex-Product": "Pacearr",
       },
     });
+    await response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`Plex token check returned HTTP ${response.status}.`);
   }
 
@@ -473,7 +490,10 @@ export class PlexIntegration {
         "X-Plex-Product": "Pacearr",
       },
     }).catch(() => { throw new Error("Could not reach Plex to discover servers."); });
-    if (!response.ok) throw new Error(`Plex discovery returned HTTP ${response.status}.`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Plex discovery returned HTTP ${response.status}.`);
+    }
     const resources = await readIntegrationJson<Array<{ name: string; clientIdentifier: string; provides: string; owned: boolean; connections: Array<{ uri: string; local: boolean }> }>>(response, "Plex");
     if (!Array.isArray(resources)) throw new Error("Plex returned an invalid server list.");
     return resources
