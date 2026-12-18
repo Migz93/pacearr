@@ -1,10 +1,11 @@
 import { createApp } from "./app.js";
 import { loadRuntimeConfig } from "./config.js";
+import { registerShutdown } from "./shutdown.js";
 import { JobScheduler } from "./job-scheduler.js";
 
 const config = loadRuntimeConfig();
 const scheduler = new JobScheduler();
-const { app, db, logger, services } = createApp(config, scheduler);
+const { app, db, logger, services, work, stopAcceptingWork } = createApp(config, scheduler);
 
 scheduler.setLogger(logger);
 scheduler.setPersistence({
@@ -95,6 +96,21 @@ if (isReady() && !settings.dryRun) {
   scheduler.runNow("rolling-reconcile");
 }
 
-app.listen(config.port, () => {
+const server = app.listen(config.port, () => {
   logger.info("Pacearr listening", { url: `http://0.0.0.0:${config.port}`, port: config.port });
+});
+
+
+registerShutdown({
+  server,
+  stop: async () => {
+    stopAcceptingWork();
+    services.stopPlexSessionMonitor();
+    await scheduler.stop();
+  },
+  close: async () => {
+    await work.drain();
+    db.close();
+    await logger.close();
+  }
 });

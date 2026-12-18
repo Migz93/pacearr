@@ -1,3 +1,4 @@
+import { PendingWork } from "./shutdown.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -37,7 +38,7 @@ function sanitizeForPath(value: string): string {
 export class PlexArtworkService {
   private readonly artworkDir: string;
 
-  constructor(private readonly db: PacearrDatabase, private readonly logger: Logger, dataDir: string) {
+  constructor(private readonly db: PacearrDatabase, private readonly logger: Logger, dataDir: string, private readonly work = new PendingWork()) {
     this.artworkDir = path.join(dataDir, "plex-artwork");
     fs.mkdirSync(this.artworkDir, { recursive: true });
   }
@@ -232,7 +233,7 @@ export class PlexArtworkService {
     const accent = "#6fd3a6";
     const measureGroup = async (size: number) => {
       const lh = Math.round(size * 1.2);
-      const widths = await Promise.all(lines.map((line) => this.measureTextWidth(line, size)));
+      const widths = await this.work.all(lines.map((line) => this.measureTextWidth(line, size)));
       const textBlockWidth = Math.max(...widths);
       const iconSize = lines.length * lh;
       const iconGap = Math.round(size * 0.35);

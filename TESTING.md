@@ -19,7 +19,7 @@ validation stays focused on the task.
 
 | Workflow check | What it checks |
 |---|---|
-| Docker AMD64 build and startup | Production Docker build, fresh unconfigured startup, container health and HTTP endpoint, SQLite native module, writable `/config`, and non-root app process |
+| Docker AMD64 build and startup | Production Docker build, fresh unconfigured startup, container health and HTTP endpoint, SQLite native module, writable `/config`, non-root app process, graceful stop and restart using the same storage |
 | Docker ARM64 build | Production Docker build under QEMU for `linux/arm64`; startup is not tested |
 
 These run automatically on pull requests without publishing images. Builds need
@@ -225,6 +225,12 @@ Runs against a temporary SQLite database. Safe to run any time.
 | A job whose last run failed before a restart catches up | A persisted `error` status retries after boot even when the last success is within the interval |
 | A failed catch-up run waits a full interval before retrying | A persistently failing job cannot retry in a tight loop even though `lastRunAt` only advances on success |
 | runAfterActiveAndWait waits for a fresh run after an active one, not the active run | A caller that needs work started after its request (the Sonarr tag import's full history read) is not satisfied by a run already in progress: it resolves only after a queued fresh run finishes |
+
+### `tests/server/shutdown.test.ts` — Graceful shutdown
+
+| Test | What it checks |
+|---|---|
+| Shutdown lifecycle | Active jobs drain, pending follow-up callers resolve without triggering new jobs, manual and timer rejection is reported, work spawned by failed parallel requests drains, and signal handling is idempotent, bounded and closes keep-alive connections. |
 
 ### `tests/server/schedule-interval.test.ts` — Scheduled interval bounds
 
