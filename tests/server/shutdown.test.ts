@@ -48,7 +48,7 @@ test("unexpected background execution rejection is reported for manual and timer
     scheduler.setLogger({
       debug() {}, info() {}, warn() {},
       error(message: string) { report(message); }
-    } as Logger);
+    } as unknown as Logger);
     scheduler.setPersistence({
       load: () => null,
       save: () => { throw new Error("storage unavailable"); }
