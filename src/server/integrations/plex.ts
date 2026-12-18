@@ -1,3 +1,4 @@
+import { PendingWork } from "../shutdown.js";
 import crypto from "node:crypto";
 import { parseStringPromise } from "xml2js";
 import type { ConnectionTestResult, PlexSettingsInput } from "../../shared/types.js";
@@ -132,7 +133,7 @@ function normalizeSessionVideo(video: any): PlexEpisodeActivity | null {
 }
 
 export class PlexIntegration {
-  constructor(private readonly settings: PlexSettingsInput, private readonly logger: Logger) {}
+  constructor(private readonly settings: PlexSettingsInput, private readonly logger: Logger, private readonly work = new PendingWork()) {}
 
   private buildServerUrl(pathname: string) {
     return buildPlexServerUrl(this.settings.serverUrl, pathname);
@@ -300,9 +301,9 @@ export class PlexIntegration {
       ...(ids.tvdbId ? [`tvdb://${ids.tvdbId}`] : []),
       ...(ids.imdbId ? [`imdb://${ids.imdbId}`] : []),
     ];
-    const matchesByIdentifier = await Promise.all(identifiers.map(async (identifier) => ({
+    const matchesByIdentifier = await this.work.all(identifiers.map(async (identifier) => ({
       identifier,
-      matches: (await Promise.all(tvSections.map((section) => this.findArtworkGuidInSection(section, identifier)))).flat(),
+      matches: (await this.work.all(tvSections.map((section) => this.findArtworkGuidInSection(section, identifier)))).flat(),
     })));
     const nonEmpty = matchesByIdentifier.filter((result) => result.matches.length > 0);
     if (nonEmpty.length === 0) {
@@ -330,7 +331,7 @@ export class PlexIntegration {
     if (candidates.length > 1) {
       // The same Plex show in several libraries. Only the copy in Sonarr's
       // folder reflects the seasons Pacearr keeps, so only it gets artwork.
-      const tied = await Promise.all(candidates.map(async (candidate) => ({ ...candidate, folders: await this.getItemFolders(candidate.ratingKey) })));
+      const tied = await this.work.all(candidates.map(async (candidate) => ({ ...candidate, folders: await this.getItemFolders(candidate.ratingKey) })));
       const sonarrFolder = ids.path ? normalizeFolder(ids.path) : null;
       const inSonarrFolder = sonarrFolder ? tied.filter((candidate) => candidate.folders.some((folder) => normalizeFolder(folder) === sonarrFolder)) : [];
       if (inSonarrFolder.length !== 1) {
@@ -379,7 +380,7 @@ export class PlexIntegration {
       .map((match) => attr(match))
       .filter((match) => match.type === "show" && typeof match.guid === "string" && match.guid.startsWith("plex://show/"))
       .map((match) => String(match.guid));
-    const found = await Promise.all(plexGuids.map(async (guid) => {
+    const found = await this.work.all(plexGuids.map(async (guid) => {
       const items = await this.requestServerXml(`/library/sections/${encodeURIComponent(section.key)}/all?type=2&guid=${encodeURIComponent(guid)}`);
       return toArray(items?.MediaContainer?.Directory).map((item) => attr(item))
         .filter((item) => item.type === "show" && item.guid === guid && item.ratingKey)

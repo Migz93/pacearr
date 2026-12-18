@@ -1,5 +1,6 @@
 import type { JobInfo } from "../shared/types.js";
 import type { Logger } from "./logger.js";
+import { PendingWork } from "./shutdown.js";
 
 // Node clamps longer delays to 1ms, which would make a monthly job run in a loop.
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
@@ -36,6 +37,8 @@ export class JobScheduler {
   private readonly catchUpDelayMs: number;
   private readonly catchUpSpacingMs: number;
   private logger?: Logger;
+  private readonly work = new PendingWork();
+  private stopping = false;
   private isReady: () => boolean = () => true;
   private loadPersistedState?: (id: string) => { lastRunAt: string | null; lastRunStatus: "success" | "error" | null } | null | undefined;
   private savePersistedState?: (id: string, state: { lastRunAt: string | null; lastRunStatus: "success" | "error" | null }) => void;
@@ -43,6 +46,19 @@ export class JobScheduler {
   constructor(options: { catchUpDelayMs?: number; catchUpSpacingMs?: number } = {}) {
     this.catchUpDelayMs = options.catchUpDelayMs ?? DEFAULT_CATCH_UP_DELAY_MS;
     this.catchUpSpacingMs = options.catchUpSpacingMs ?? DEFAULT_CATCH_UP_SPACING_MS;
+  }
+
+  stop(): Promise<void> {
+    this.stopping = true;
+    for (const job of this.jobs.values()) {
+      if (job.timeout) clearTimeout(job.timeout);
+      job.timeout = null;
+      job.nextRunAt = null;
+      job.catchUpAtMs = null;
+      job.pendingManualRun = false;
+      for (const resolve of job.queuedRunWaiters.splice(0)) resolve(false);
+    }
+    return this.work.drain();
   }
 
   setLogger(logger: Logger): void {
@@ -68,7 +84,7 @@ export class JobScheduler {
    * an overdue job does, from its last recorded run.
    */
   resumeAfterSetup() {
-    if (!this.isReady()) return;
+    if (this.stopping || !this.isReady()) return;
     for (const job of this.jobs.values()) {
       if (!job.waitingForSetup) continue;
       job.waitingForSetup = false;
@@ -128,6 +144,7 @@ export class JobScheduler {
    * so they cannot postpone a polling fallback that must still fire on its cadence.
    */
   runNow(id: string, options: { keepSchedule?: boolean } = {}) {
+    if (this.stopping) return false;
     const job = this.jobs.get(id);
     if (!job || !job.enabled) return false;
     if (job.activeRuns > 0) {
@@ -135,7 +152,7 @@ export class JobScheduler {
       return false;
     }
     this.logger?.info("Scheduled job triggered manually", { id });
-    void this.execute(job, false, options.keepSchedule);
+    this.runInBackground(job, false, options.keepSchedule);
     return true;
   }
 
@@ -145,6 +162,7 @@ export class JobScheduler {
    * current calculation finishes, rather than silently dropping that newer result.
    */
   runNowOrQueue(id: string) {
+    if (this.stopping) return false;
     const job = this.jobs.get(id);
     if (!job || !job.enabled) return false;
     if (job.activeRuns === 0) return this.runNow(id);
@@ -160,18 +178,20 @@ export class JobScheduler {
    * rather than a run that began earlier. Resolves false if the job did not complete.
    */
   runAfterActiveAndWait(id: string): Promise<boolean> {
+    if (this.stopping) return Promise.resolve(false);
     const job = this.jobs.get(id);
     if (!job || !job.enabled) return Promise.resolve(false);
-    if (job.activeRuns === 0) return this.execute(job, false);
+    if (job.activeRuns === 0) return this.work.track(this.execute(job, false));
     job.pendingManualRun = true;
     this.logger?.info("Queued manual job run after active run", { id, activeRuns: job.activeRuns });
     return new Promise((resolve) => { job.queuedRunWaiters.push(resolve); });
   }
 
   async runNowAndWait(id: string) {
+    if (this.stopping) return false;
     const job = this.jobs.get(id);
     if (!job || !job.enabled) return null;
-    return this.execute(job, false);
+    return this.work.track(this.execute(job, false));
   }
 
   listJobs(): JobInfo[] {
@@ -188,7 +208,7 @@ export class JobScheduler {
   private reschedule(job: ScheduledJob) {
     if (job.timeout) clearTimeout(job.timeout);
     job.timeout = null;
-    if (!job.enabled) {
+    if (this.stopping || !job.enabled) {
       job.catchUpAtMs = null;
       job.nextRunAt = null;
       return;
@@ -230,14 +250,25 @@ export class JobScheduler {
   private waitUntil(job: ScheduledJob, targetMs: number) {
     const remainingMs = Math.max(0, targetMs - Date.now());
     job.timeout = setTimeout(() => {
-      if (!job.enabled) return;
+      if (this.stopping || !job.enabled) return;
       // Keep the original target so long schedules retain their intended cadence.
       if (targetMs > Date.now()) {
         this.waitUntil(job, targetMs);
         return;
       }
-      void this.execute(job, true);
+      this.runInBackground(job, true);
     }, Math.min(remainingMs, MAX_TIMEOUT_MS));
+  }
+
+  private runInBackground(job: ScheduledJob, scheduled: boolean, keepSchedule = false, waiters: Array<(completed: boolean) => void> = []) {
+    void this.work.track(this.execute(job, scheduled, keepSchedule).then((completed) => {
+      for (const resolve of waiters) resolve(completed);
+    }).catch((error) => {
+      const details = { id: job.id, error: error instanceof Error ? error.message : String(error) };
+      if (this.logger) this.logger.error("Job execution rejected", details);
+      else console.error("Job execution rejected", details);
+      for (const resolve of waiters) resolve(false);
+    }));
   }
 
   private async execute(job: ScheduledJob, scheduled: boolean, keepSchedule = false) {
@@ -293,11 +324,11 @@ export class JobScheduler {
       return false;
     } finally {
       job.activeRuns = Math.max(0, job.activeRuns - 1);
-      if (job.activeRuns === 0 && job.enabled && job.pendingManualRun) {
+      if (!this.stopping && job.activeRuns === 0 && job.enabled && job.pendingManualRun) {
         job.pendingManualRun = false;
         const waiters = job.queuedRunWaiters.splice(0);
         this.logger?.info("Running queued manual job", { id: job.id });
-        void this.execute(job, false).then((completed) => { for (const resolve of waiters) resolve(completed); });
+        this.runInBackground(job, false, false, waiters);
       }
     }
   }

@@ -18,6 +18,7 @@ import { JobScheduler } from "./job-scheduler.js";
 import { Logger } from "./logger.js";
 import { createGlobalRateLimiter, createSignInRateLimiter } from "./rate-limit.js";
 import { normaliseScheduleIntervalDays, normaliseScheduleIntervalHours, normaliseScheduleIntervalMinutes, parseScheduleIntervalMinutes, scheduleIntervalValueInUnit } from "./schedule-interval.js";
+import { PendingWork } from "./shutdown.js";
 import { PacearrServices } from "./services.js";
 import { APP_VERSION, BUILD_CHANNEL, BUILD_COMMIT } from "./version.js";
 
@@ -33,12 +34,6 @@ function parseCookies(rawCookie = "") {
     if (index !== -1) acc.set(pair.slice(0, index), decodeURIComponent(pair.slice(index + 1)));
     return acc;
   }, new Map());
-}
-
-function asyncRoute(handler: (req: Request, res: Response) => Promise<void>) {
-  return (req: Request, res: Response, next: NextFunction) => {
-    handler(req, res).catch(next);
-  };
 }
 
 /**
@@ -219,9 +214,20 @@ const JOB_LABELS: Record<string, { name: string; intervalDescription: (settings:
 export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   const logger = new Logger(config.dataDir);
   const db = new PacearrDatabase(config, logger);
+  const work = new PendingWork();
   const imageCache = new ImageCacheService(config.dataDir, logger);
-  const services = new PacearrServices(db, logger, imageCache, config.dataDir);
+  const services = new PacearrServices(db, logger, imageCache, config.dataDir, work);
   const app = express();
+  let stopping = false;
+  const rejectDuringShutdown = (_req: Request, res: Response, next: NextFunction) => {
+    if (stopping) {
+      res.setHeader("Connection", "close");
+      res.status(503).json({ error: "Server is shutting down." });
+      return;
+    }
+    next();
+  };
+  app.use(rejectDuringShutdown);
   const sessionSecret = db.getSessionSecret();
 
   function isAnyJobRunning(...ids: string[]) {
@@ -255,6 +261,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   // exempt from the count (see rate-limit.ts); /images still requires a session.
   app.use(createGlobalRateLimiter(logger));
   app.use(express.json({ limit: "2mb" }));
+  app.use(rejectDuringShutdown);
 
   app.use((req, _res, next) => {
     const raw = parseCookies(req.headers.cookie).get(config.sessionCookieName);
@@ -294,7 +301,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ authenticated: Boolean(req.sessionUser), user: req.sessionUser ?? null });
   });
 
-  app.post("/api/auth/plex", createSignInRateLimiter(logger), asyncRoute(async (req, res) => {
+  app.post("/api/auth/plex", createSignInRateLimiter(logger), work.handler(async (req, res) => {
     const token = requiredString((req.body as { authToken?: string }).authToken, "authToken");
     const account = await PlexIntegration.fetchAccountByToken(token);
     const existingOwner = db.getPlexOwnerIdentity();
@@ -322,14 +329,14 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     logger.info("User signed out", { plexId: req.sessionUser?.plexId ?? null });
   });
 
-  app.post("/api/plex/discover", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/plex/discover", requireAuth, work.handler(async (req, res) => {
     const token = requiredString((req.body as { token?: string }).token ?? db.getPlexOwnerToken(), "token");
     const servers = await PlexIntegration.discoverServers(token);
     logger.info("Plex server discovery completed", { servers: servers.length });
     res.json({ servers });
   }));
 
-  app.get("/api/setup/plex/servers", requireAuth, asyncRoute(async (_req, res) => {
+  app.get("/api/setup/plex/servers", requireAuth, work.handler(async (_req, res) => {
     const token = requiredString(db.getPlexOwnerToken(), "Plex owner token");
     const servers = await PlexIntegration.discoverServers(token);
     const options: PlexConnectionOption[] = [];
@@ -354,18 +361,18 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json(options);
   }));
 
-  app.post("/api/settings/plex/test", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/settings/plex/test", requireAuth, work.handler(async (req, res) => {
     const token = requiredString(db.getPlexOwnerToken(), "Plex owner token");
     const settings = buildPlexSettingsFromPayload(token, req.body as PlexConfigPayload);
-    const result = await new PlexIntegration(settings, logger).testConnection();
+    const result = await new PlexIntegration(settings, logger, work).testConnection();
     res.status(result.ok ? 200 : 400).json({ ok: result.ok, message: result.message });
   }));
 
-  app.post("/api/settings/plex", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/settings/plex", requireAuth, work.handler(async (req, res) => {
     const token = requiredString(db.getPlexOwnerToken(), "Plex owner token");
     const previousSettings = readPreviousConnection(() => db.getPlexSettings());
     const settings = buildPlexSettingsFromPayload(token, req.body as PlexConfigPayload);
-    const result = await new PlexIntegration(settings, logger).testConnection();
+    const result = await new PlexIntegration(settings, logger, work).testConnection();
     if (!result.ok) {
       res.status(400).json({ ok: result.ok, message: result.message });
       return;
@@ -396,7 +403,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ ok: true, plex: db.getPlexSettingsView(), users: await services.listUsers() });
   }));
 
-  app.post("/api/settings/plex/repair", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/settings/plex/repair", requireAuth, work.handler(async (req, res) => {
     const connection = db.getPlexSettingsView();
     if (!connection?.serverUrl) {
       res.status(400).json({ error: "Save a Plex server connection in Settings first." });
@@ -419,7 +426,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
       return;
     }
 
-    const result = await new PlexIntegration({ ...connection, token }, logger).testConnection({ requireLibraryAccess: true });
+    const result = await new PlexIntegration({ ...connection, token }, logger, work).testConnection({ requireLibraryAccess: true });
     if (!result.ok) {
       res.status(400).json({ error: result.message });
       return;
@@ -438,7 +445,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ plex: db.getPlexSettingsView() });
   }));
 
-  app.post("/api/settings/sonarr/test", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/settings/sonarr/test", requireAuth, work.handler(async (req, res) => {
     const settings = {
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),
       apiKey: requiredString((typeof req.body.apiKey === "string" && req.body.apiKey.trim()) || db.getSonarrSettings()?.apiKey, "apiKey"),
@@ -447,7 +454,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ ok, message });
   }));
 
-  app.post("/api/settings/sonarr", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/settings/sonarr", requireAuth, work.handler(async (req, res) => {
     const settings = {
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),
       apiKey: requiredString((typeof req.body.apiKey === "string" && req.body.apiKey.trim()) || db.getSonarrSettings()?.apiKey, "apiKey"),
@@ -468,10 +475,10 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
 
   // Import from Sonarr tags is two steps: a read-only preview the administrator confirms,
   // then the import, which is limited to the series IDs that preview listed.
-  app.get("/api/sonarr/tag-import", requireAuth, asyncRoute(async (_req, res) => {
+  app.get("/api/sonarr/tag-import", requireAuth, work.handler(async (_req, res) => {
     res.json(await services.previewSonarrTagImport());
   }));
-  app.post("/api/sonarr/tag-import", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/sonarr/tag-import", requireAuth, work.handler(async (req, res) => {
     const enrollSeriesIds = seriesIdList(req.body.enrollSeriesIds);
     const ignoreSeriesIds = seriesIdList(req.body.ignoreSeriesIds);
     const confirmationToken = req.body.confirmationToken;
@@ -492,7 +499,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
       logger.info("Sonarr tag import re-adopted shows; scheduling full history reconciliation then rolling reconciliation", { enrolled: result.enrolled });
       // runAfterActiveAndWait waits out a full read already in progress and then runs a
       // fresh one, so the rolling reconcile never starts ahead of the history it needs.
-      void scheduler.runAfterActiveAndWait("full-history-reconcile")
+      void work.track(scheduler.runAfterActiveAndWait("full-history-reconcile")
         .then((completed) => {
           if (!completed) {
             logger.warn("Full history reconciliation after the Sonarr tag import did not complete; re-adopted shows stay protected from cleanup until one succeeds", { enrolled: result.enrolled });
@@ -500,12 +507,12 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
           // Still run: it reconciles every other show, and skips the protected ones.
           scheduler.runNowOrQueue("rolling-reconcile");
         })
-        .catch((error) => logger.warn("Post-import reconciliation failed to start", { error: error instanceof Error ? error.message : String(error) }));
+        .catch((error) => logger.warn("Post-import reconciliation failed to start", { error: error instanceof Error ? error.message : String(error) })));
     }
     res.json(result);
   }));
 
-  app.post("/api/settings/tautulli/test", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/settings/tautulli/test", requireAuth, work.handler(async (req, res) => {
     const settings = {
       enabled: true,
       baseUrl: requiredString(req.body.baseUrl, "baseUrl"),
@@ -779,11 +786,11 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ updated: true });
   });
 
-  app.get("/api/dashboard", requireAuth, asyncRoute(async (_req, res) => {
+  app.get("/api/dashboard", requireAuth, work.handler(async (_req, res) => {
     res.json(await services.buildDashboard(scheduler?.listJobs() ?? []));
   }));
 
-  app.get("/api/users", requireAuth, asyncRoute(async (_req, res) => {
+  app.get("/api/users", requireAuth, work.handler(async (_req, res) => {
     res.json({ users: await services.listUsers() });
   }));
   app.get("/api/users/unmapped-tautulli", requireAuth, (_req, res) => {
@@ -819,7 +826,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
       throw error;
     }
   });
-  app.post("/api/users/discover", requireAuth, asyncRoute(async (_req, res) => {
+  app.post("/api/users/discover", requireAuth, work.handler(async (_req, res) => {
     const discovered = await services.discoverPlexUsers();
     logger.info("Plex user discovery requested", { users: discovered.length });
     // discoverPlexUsers returns the raw UserRecord shape; the client needs the
@@ -871,7 +878,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.json({ user });
   });
 
-  app.get("/api/shows", requireAuth, asyncRoute(async (req, res) => {
+  app.get("/api/shows", requireAuth, work.handler(async (req, res) => {
     const refreshing = isAnyJobRunning("sonarr-library-refresh", "recommendation-refresh");
     if (!db.getSonarrLibraryCache() && !refreshing) scheduler?.runNow("sonarr-library-refresh");
     res.json({
@@ -887,26 +894,26 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     const alreadyRunning = isAnyJobRunning("sonarr-library-refresh");
     res.json({ triggered: alreadyRunning ? false : scheduler?.runNow("sonarr-library-refresh") ?? false });
   });
-  app.get("/api/shows/:seriesId", requireAuth, asyncRoute(async (req, res) => {
+  app.get("/api/shows/:seriesId", requireAuth, work.handler(async (req, res) => {
     res.json(await services.getShowDetail(Number(req.params.seriesId)));
   }));
-  app.post("/api/shows/:seriesId/enroll", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/shows/:seriesId/enroll", requireAuth, work.handler(async (req, res) => {
     const options = {
       applyBaseline: req.body.applyBaseline !== false,
       importHistory: req.body.importHistory !== false,
     };
     const enrollment = await services.beginEnrollment(Number(req.params.seriesId), options);
     res.json({ ok: true, message: `Enrolled ${enrollment.rolling.title}. Setup continues in the background.`, rollingShowId: enrollment.rolling.id });
-    void services.completeEnrollment(enrollment.series, enrollment.rolling, enrollment.operation, options).catch((error) => {
+    void work.track(services.completeEnrollment(enrollment.series, enrollment.rolling, enrollment.operation, options).catch((error) => {
       logger.error("Enrollment setup failed after show was enrolled", {
         seriesId: enrollment.series.id,
         rollingShowId: enrollment.rolling.id,
         title: enrollment.rolling.title,
         error: error instanceof Error ? error.message : String(error),
       });
-    });
+    }));
   }));
-  app.get("/api/recommendations", requireAuth, asyncRoute(async (req, res) => {
+  app.get("/api/recommendations", requireAuth, work.handler(async (req, res) => {
     const refreshing = isAnyJobRunning("sonarr-library-refresh", "recommendation-refresh");
     if (!db.getRecommendationCache() && !refreshing) scheduler?.runNow(recommendationRefreshTargetId());
     res.json(services.listRecommendations(req.query.includeIgnored === "true", refreshing || !db.getRecommendationCache()));
@@ -914,7 +921,7 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
   app.post("/api/recommendations/refresh", requireAuth, (_req, res) => {
     res.json({ triggered: runRecommendationRefreshNow() });
   });
-  app.post("/api/recommendations/:seriesId/ignore", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/recommendations/:seriesId/ignore", requireAuth, work.handler(async (req, res) => {
     const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
     if (!title) {
       res.status(400).json({ error: "A show title is required." });
@@ -926,29 +933,29 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     }
     res.json({ ok: true });
   }));
-  app.delete("/api/recommendations/:seriesId/ignore", requireAuth, asyncRoute(async (req, res) => {
+  app.delete("/api/recommendations/:seriesId/ignore", requireAuth, work.handler(async (req, res) => {
     await services.unignoreRecommendation(Number(req.params.seriesId));
     res.json({ ok: true });
   }));
-  app.post("/api/rolling-shows/:id/reset", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/rolling-shows/:id/reset", requireAuth, work.handler(async (req, res) => {
     res.json(await services.resetShow(Number(req.params.id)));
   }));
-  app.post("/api/rolling-shows/:id/seasons/:season/expansion", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/rolling-shows/:id/seasons/:season/expansion", requireAuth, work.handler(async (req, res) => {
     res.json(await services.expandSeasonManually(Number(req.params.id), Number(req.params.season)));
   }));
-  app.post("/api/rolling-shows/:id/seasons/:season/exclusion", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/rolling-shows/:id/seasons/:season/exclusion", requireAuth, work.handler(async (req, res) => {
     res.json(await services.setSeasonExcluded(Number(req.params.id), Number(req.params.season), true));
   }));
-  app.delete("/api/rolling-shows/:id/seasons/:season/exclusion", requireAuth, asyncRoute(async (req, res) => {
+  app.delete("/api/rolling-shows/:id/seasons/:season/exclusion", requireAuth, work.handler(async (req, res) => {
     res.json(await services.setSeasonExcluded(Number(req.params.id), Number(req.params.season), false));
   }));
-  app.post("/api/rolling-shows/:id/seasons/:season/episodes/:episode/exclusion", requireAuth, asyncRoute(async (req, res) => {
+  app.post("/api/rolling-shows/:id/seasons/:season/episodes/:episode/exclusion", requireAuth, work.handler(async (req, res) => {
     res.json(await services.setEpisodeExcluded(Number(req.params.id), Number(req.params.season), Number(req.params.episode), true));
   }));
-  app.delete("/api/rolling-shows/:id/seasons/:season/episodes/:episode/exclusion", requireAuth, asyncRoute(async (req, res) => {
+  app.delete("/api/rolling-shows/:id/seasons/:season/episodes/:episode/exclusion", requireAuth, work.handler(async (req, res) => {
     res.json(await services.setEpisodeExcluded(Number(req.params.id), Number(req.params.season), Number(req.params.episode), false));
   }));
-  app.delete("/api/rolling-shows/:id", requireAuth, asyncRoute(async (req, res) => {
+  app.delete("/api/rolling-shows/:id", requireAuth, work.handler(async (req, res) => {
     const result = await services.removeShow(Number(req.params.id));
     if (result.ok) runRecommendationRefreshNow();
     res.json(result);
@@ -1022,5 +1029,5 @@ export function createApp(config: RuntimeConfig, scheduler?: JobScheduler) {
     res.status(500).json({ error: error instanceof Error ? error.message : String(error), id });
   });
 
-  return { app, db, logger, services };
+  return { app, db, logger, services, work, stopAcceptingWork: () => { stopping = true; } };
 }

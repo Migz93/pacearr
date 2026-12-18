@@ -1,3 +1,4 @@
+import { PendingWork } from "./shutdown.js";
 import type { PacearrSonarrTag, SonarrSeries, SonarrTagImportPreview, SonarrTagImportShow } from "../shared/types.js";
 import type { PacearrDatabase } from "./db/index.js";
 import { isNotFoundError } from "./integrations/request.js";
@@ -38,6 +39,7 @@ export class SonarrTagMirror {
     private readonly isSeriesBusy: (seriesId: number) => boolean,
     /** How long a reconcile waits for deferred series to become free, and how often it checks. */
     private readonly busyRetry: { timeoutMs: number; pollMs: number } = { timeoutMs: 60_000, pollMs: 2_000 },
+    private readonly work = new PendingWork(),
   ) {}
 
   /**
@@ -216,7 +218,7 @@ export class SonarrTagMirror {
    */
   async planImport(): Promise<{ preview: Omit<SonarrTagImportPreview, "confirmationToken">; seriesById: Map<number, SonarrSeries> }> {
     const sonarr = this.getSonarr();
-    const [tags, series] = await Promise.all([sonarr.getTags(), sonarr.getSeries()]);
+    const [tags, series] = await this.work.all([sonarr.getTags(), sonarr.getSeries()]);
     const tagIds = tagIdsFromList(tags);
     const pending = new Set(this.db.listSonarrTagRemovals().map((entry) => `${entry.sonarrSeriesId}:${entry.tag}`));
     const known = new Set([...this.db.listRollingShows().map((show) => show.sonarrSeriesId), ...this.db.listIgnoredRecommendationIds()]);

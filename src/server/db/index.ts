@@ -287,6 +287,10 @@ export class PacearrDatabase {
     }
   }
 
+  close(): void {
+    this.db.close();
+  }
+
   transaction<T>(work: () => T): T {
     return this.db.transaction(work)();
   }
