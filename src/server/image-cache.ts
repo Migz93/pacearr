@@ -86,6 +86,7 @@ export class ImageCacheService {
         },
       });
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         this.logger.warn("Image cache fetch failed", { kind: input.kind, status: response.status, ...input.logMeta });
         return null;
       }
@@ -93,6 +94,7 @@ export class ImageCacheService {
       const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
       const extension = CONTENT_TYPE_EXTENSIONS[contentType];
       if (!extension) {
+        await response.body?.cancel().catch(() => {});
         this.logger.warn("Image cache rejected non-image response", { kind: input.kind, contentType, ...input.logMeta });
         return null;
       }

@@ -1,10 +1,11 @@
+import { closeOutboundConnections, registerShutdown } from "./shutdown.js";
 import { createApp } from "./app.js";
 import { loadRuntimeConfig } from "./config.js";
-import { registerShutdown } from "./shutdown.js";
 import { JobScheduler } from "./job-scheduler.js";
 
 const config = loadRuntimeConfig();
 const scheduler = new JobScheduler();
+const rollingReconcileAbort = new AbortController();
 const { app, db, logger, services, work, stopAcceptingWork } = createApp(config, scheduler);
 
 scheduler.setLogger(logger);
@@ -57,7 +58,7 @@ scheduler.registerRecurringJob({
 scheduler.registerRecurringJob({
   id: "rolling-reconcile",
   intervalMs: settings.rollingReconcileIntervalHours * 60 * 60 * 1000,
-  task: () => services.reconcileRollingShows().then(() => undefined),
+  task: () => services.reconcileRollingShows(rollingReconcileAbort.signal).then(() => undefined),
 });
 scheduler.registerRecurringJob({
   id: "sonarr-library-refresh",
@@ -106,10 +107,12 @@ registerShutdown({
   stop: async () => {
     stopAcceptingWork();
     services.stopPlexSessionMonitor();
+    rollingReconcileAbort.abort(new Error("Rolling monitoring reconciliation interrupted by shutdown"));
     await scheduler.stop();
   },
   close: async () => {
     await work.drain();
+    await closeOutboundConnections();
     db.close();
     await logger.close();
   }

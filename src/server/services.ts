@@ -2947,7 +2947,7 @@ export class PacearrServices {
     return { ok: true, message: `Checked ${events.length} active Tautulli sessions.`, processed: events.length, changed };
   }
 
-  async reconcileRollingShows(): Promise<RunResult> {
+  async reconcileRollingShows(signal?: AbortSignal): Promise<RunResult> {
     const settings = this.db.getAppSettings();
     this.logger.info("Rolling monitoring reconciliation started", { viewerActivityWindowDays: settings.viewerActivityWindowDays });
     let changed = 0;
@@ -2955,6 +2955,8 @@ export class PacearrServices {
     const episodeCache: EpisodeCache = new Map();
     const shows = this.db.listRollingShows();
     for (const [index, snapshot] of shows.entries()) {
+      // Finish the current show before stopping; its writes may already have started.
+      signal?.throwIfAborted();
       const operation = this.acquireSeriesOperation(snapshot.sonarrSeriesId);
       if (operation === null) {
         this.logger.info("Skipped reconciliation while another show operation is running", {
