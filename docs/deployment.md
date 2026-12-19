@@ -38,7 +38,9 @@ An idle window is not required; running jobs may be interrupted.
 Pacearr handles SIGTERM and SIGINT by closing the HTTP listener, stopping
 scheduled and manual job starts, and waiting for already accepted requests
 and background work. Queued scheduler follow-ups are cancelled, and the persistent Plex playback
-monitor is stopped so it cannot restart during shutdown.
+monitor is stopped so it cannot restart during shutdown. Rolling monitoring
+reconciliation finishes its current show, skips the remaining shows and records
+the interrupted run for retry after startup.
 Once drained, it releases outbound HTTP connections, closes SQLite and ends logging, then exits with status 0.
 If work cannot finish within 50 seconds, the process exits with status 1 without
 closing SQLite underneath running work.

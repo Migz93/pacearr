@@ -238,6 +238,8 @@ Runs against a temporary SQLite database. Safe to run any time.
 |---|---|
 | Live Plex stream and stalled history response | Boots the normal server entrypoint with disposable Plex/Sonarr settings, waits for the live event stream, completes a manually triggered history job against a mock stalled error response, and verifies graceful exit and closure of both connections. |
 
+The rolling reconciliation regression in `tests/server/history-noise.test.ts` verifies that stopping between shows permits the current Sonarr write to finish and prevents work on the next enrolled show.
+
 ### `tests/server/schedule-interval.test.ts` — Scheduled interval bounds
 
 | Test | What it checks |

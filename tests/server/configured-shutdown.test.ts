@@ -31,7 +31,7 @@ async function waitFor(check: () => boolean | Promise<boolean>, description: str
   assert.fail(`Timed out waiting for ${description}`);
 }
 
-test("configured Pacearr entrypoint shuts down with a live Plex stream and a discarded history response", async () => {
+test("configured Pacearr entrypoint shuts down with a live Plex stream and a discarded history response", async (t) => {
   const dataDir = mkdtempSync(path.join(tmpdir(), "pacearr-configured-shutdown-"));
   let streamConnected = false;
   let streamClosed = false;
@@ -52,6 +52,13 @@ test("configured Pacearr entrypoint shuts down with a live Plex stream and a dis
     } else {
       res.writeHead(404);
       res.end();
+    }
+  });
+  t.after(async () => {
+    try {
+      await close(upstream);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
   const upstreamPort = await listen(upstream);
@@ -123,7 +130,5 @@ test("configured Pacearr entrypoint shuts down with a live Plex stream and a dis
     clearTimeout(timeout);
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await closed;
-    await close(upstream);
-    rmSync(dataDir, { recursive: true, force: true });
   }
 });
