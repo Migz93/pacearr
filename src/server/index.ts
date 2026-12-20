@@ -1,10 +1,12 @@
+import { closeOutboundConnections, registerShutdown } from "./shutdown.js";
 import { createApp } from "./app.js";
 import { loadRuntimeConfig } from "./config.js";
 import { JobScheduler } from "./job-scheduler.js";
 
 const config = loadRuntimeConfig();
 const scheduler = new JobScheduler();
-const { app, db, logger, services } = createApp(config, scheduler);
+const rollingReconcileAbort = new AbortController();
+const { app, db, logger, services, work, stopAcceptingWork } = createApp(config, scheduler);
 
 scheduler.setLogger(logger);
 scheduler.setPersistence({
@@ -22,7 +24,6 @@ function isReady() {
 scheduler.setReadiness(isReady);
 
 const settings = db.getAppSettings();
-const tautulliSettings = db.getTautulliSettings();
 scheduler.registerRecurringJob({
   id: "session-check",
   intervalMs: settings.sessionPollIntervalMinutes * 60 * 1000,
@@ -45,7 +46,7 @@ scheduler.registerRecurringJob({
 scheduler.registerRecurringJob({
   id: "tautulli-session-check",
   intervalMs: settings.tautulliSessionPollIntervalMinutes * 60 * 1000,
-  enabled: tautulliSettings.enabled && Boolean(tautulliSettings.baseUrl && tautulliSettings.apiKey),
+  enabled: db.hasTautulliConnection(),
   task: () => services.checkTautulliActiveSessions().then(() => undefined),
 });
 scheduler.registerRecurringJob({
@@ -57,7 +58,7 @@ scheduler.registerRecurringJob({
 scheduler.registerRecurringJob({
   id: "rolling-reconcile",
   intervalMs: settings.rollingReconcileIntervalHours * 60 * 60 * 1000,
-  task: () => services.reconcileRollingShows().then(() => undefined),
+  task: () => services.reconcileRollingShows(rollingReconcileAbort.signal).then(() => undefined),
 });
 scheduler.registerRecurringJob({
   id: "sonarr-library-refresh",
@@ -96,6 +97,23 @@ if (isReady() && !settings.dryRun) {
   scheduler.runNow("rolling-reconcile");
 }
 
-app.listen(config.port, () => {
+const server = app.listen(config.port, () => {
   logger.info("Pacearr listening", { url: `http://0.0.0.0:${config.port}`, port: config.port });
+});
+
+
+registerShutdown({
+  server,
+  stop: async () => {
+    stopAcceptingWork();
+    services.stopPlexSessionMonitor();
+    rollingReconcileAbort.abort(new Error("Rolling monitoring reconciliation interrupted by shutdown"));
+    await scheduler.stop();
+  },
+  close: async () => {
+    await work.drain();
+    await closeOutboundConnections();
+    db.close();
+    await logger.close();
+  }
 });

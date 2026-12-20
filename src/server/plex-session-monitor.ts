@@ -1,3 +1,4 @@
+import { CredentialStorageError } from "./security/credentials.js";
 import { EventSource, type ErrorEvent } from "eventsource";
 import type { PlexSettingsInput } from "../shared/types.js";
 import { buildPlexServerUrl } from "./integrations/plex.js";
@@ -79,7 +80,15 @@ export class PlexSessionMonitor {
 
   private connect(): void {
     if (this.stopped || this.source) return;
-    const settings = this.getSettings();
+    let settings: PlexSettingsInput | null;
+    try {
+      settings = this.getSettings();
+    } catch (error) {
+      if (!(error instanceof CredentialStorageError)) throw error;
+      this.status = { mode: "unavailable", description: "Replace the saved Plex credential in Settings to resume live playback." };
+      this.logger.warn(error.message);
+      return;
+    }
     if (!settings) {
       this.status = { mode: "unavailable", description: "Live playback will start after Plex is configured." };
       this.scheduleReconnect();

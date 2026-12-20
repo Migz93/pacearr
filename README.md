@@ -78,6 +78,7 @@ docker run -d \
   --network bridge \
   -p 9302:9302 \
   -v /opt/pacearr:/config \
+  --stop-timeout 60 \
   --restart unless-stopped \
   ghcr.io/migz93/pacearr:latest
 ```
@@ -93,6 +94,7 @@ services:
     container_name: pacearr
     network_mode: bridge
     restart: unless-stopped
+    stop_grace_period: 60s
     ports:
       - "9302:9302"
     volumes:

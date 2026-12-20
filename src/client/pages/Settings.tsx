@@ -512,7 +512,7 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
   const connectionDirty = !sameValues(connection, initialConnection);
   const dirty = connectionDirty || artworkEnabled !== initialArtwork;
   const status = useSaveStatus(onSavingChange);
-
+  const [repairServerUrl, setRepairServerUrl] = useState<string | null>(null);
 
   const groupedServers = useMemo(() => availableServers.map((option) => ({
     value: option.uri,
@@ -526,7 +526,7 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
   }
 
   function buildPayload(): PlexConfigPayload {
-    const parsedPort = Math.min(65535, Math.max(1, Math.floor(Number(form.port) || 32400)));
+    const parsedPort = Number(form.port);
     return form.serverUri && form.machineIdentifier
       ? { mode: "preset", serverUrl: form.serverUri, machineIdentifier: form.machineIdentifier }
       : { mode: "manual", hostname: form.hostname.trim(), port: parsedPort, useSsl: form.useSsl };
@@ -560,7 +560,22 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
     }
   }
 
+  function repairConnection() {
+    const plex = settings.plex;
+    if (!plex?.serverUrl) return;
+    setRepairServerUrl(plex.serverUrl);
+    return status.run(async () => {
+      await apiPost("/api/settings/plex/repair", {
+        serverUrl: plex.serverUrl,
+        machineIdentifier: plex.machineIdentifier ?? "",
+      });
+    }, reload, (fresh) => {
+      setForm((current) => rebaseForm(current, initial, plexFormFromSettings(fresh)));
+    });
+  }
+
   function save() {
+    setRepairServerUrl(null);
     const before = initial;
     return status.run(async () => {
       // The artwork PATCH goes first, so a failed PATCH can't leave an already-saved
@@ -580,6 +595,19 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
     <SettingsTabForm saving={status.saving}>
       <SectionCard title="Connection" description="Connect Pacearr to your Plex server. Load your available servers, or enter the address yourself.">
         {serversError && <ErrorBanner className="mb-0" message={serversError} />}
+        {settings.plex?.serverUrl && (
+          <div className="space-y-2">
+            {!settings.plex.tokenConfigured && (
+              <ErrorBanner className="mb-0" message="The saved Plex connection credential is unreadable. Save the connection again. If prompted, sign in to Plex again first." />
+            )}
+            <button type="button" className={secondaryButtonClass} disabled={stale || testing || status.saving} onClick={() => void repairConnection()}>
+              {repairServerUrl && status.saving ? "Validating..." : "Save Plex connection again"}
+            </button>
+            <p className="text-sm text-on-surface-variant">Saved server {settings.plex.serverUrl}</p>
+            {repairServerUrl && status.error && <ErrorBanner className="mb-0" message={status.error} />}
+            {repairServerUrl && status.success && <p role="status" className="text-sm text-success">Validated and saved the connection to {repairServerUrl}.</p>}
+          </div>
+        )}
         <SettingRow label="Server" hint="Pick one of the servers on your Plex account." wide htmlFor="plex-server-select">
           <div className="grid grid-cols-[minmax(0,1fr)_40px] items-center gap-2">
             <SelectInput id="plex-server-select" aria-describedby="plex-server-select-hint" value={form.serverUri} onChange={(value) => {
@@ -628,8 +656,8 @@ function PlexTab({ settings, stale, reload, onSavingChange }: SettingsTabProps) 
       <UnsavedChangesBar
         dirty={dirty}
         saving={status.saving}
-        success={status.success}
-        error={status.error}
+        success={!repairServerUrl && status.success}
+        error={repairServerUrl ? null : status.error}
         onSave={() => void save()}
         onDiscard={() => { setForm(initial); status.clearError(); }}
         saveDisabled={stale}

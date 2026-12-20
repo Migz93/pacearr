@@ -252,3 +252,35 @@ test("a rolling reconcile that only flips series-level Sonarr monitoring, with n
     cleanup();
   }
 });
+
+test("rolling reconciliation stops between shows when shutdown interrupts the sweep", async () => {
+  const { db, services, cleanup } = createHarness();
+  const controller = new AbortController();
+  const first: SonarrSeries = { id: 40, title: "A First", monitored: false, monitorNewItems: "none", seasons: [{ seasonNumber: 1, monitored: false }] };
+  const second = { ...first, id: 41, title: "B Second" };
+  db.updateAppSettings({ dryRun: false });
+  db.upsertRollingShow(first);
+  db.upsertRollingShow(second);
+  const requests: Array<{ method: string; pathname: string; body?: string }> = [];
+  const restoreFetch = installFetchStub("", {
+    seriesByIdJson: { 40: JSON.stringify(first), 41: JSON.stringify(second) },
+    episodesBySeriesJson: { 40: JSON.stringify([{ id: 4001, seriesId: 40, seasonNumber: 1, episodeNumber: 1, monitored: true, hasFile: true }]) },
+    requests
+  });
+  const fixtureFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    if (new URL(String(input)).pathname === "/api/v3/series/40") {
+      controller.abort(new Error("shutdown"));
+    }
+    return fixtureFetch(input, init);
+  }) as typeof fetch;
+  try {
+    await assert.rejects(services.reconcileRollingShows(controller.signal), /shutdown/);
+    assert.ok(requests.some(request => request.pathname === "/api/v3/series/40" && request.method === "PUT"));
+    assert.ok(!requests.some(request => request.pathname === "/api/v3/series/41"));
+  } finally {
+    restoreFetch();
+    db.close();
+    cleanup();
+  }
+});

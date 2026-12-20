@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { PacearrDatabase } from "../../src/server/db/index.js";
+import { hashSessionId, signedValue } from "../../src/server/auth.js";
+import { CREDENTIAL_PREFIX, credentialFields, decryptCredential } from "../../src/server/security/credentials.js";
 import { runMigrations } from "../../src/server/db/migrations.js";
 import type { RuntimeConfig } from "../../src/server/config.js";
 
@@ -1237,5 +1239,98 @@ test("Migration 25 clears ignore records for shows that are already enrolled", (
   } finally {
     raw.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("credential migration is atomic and a database-only snapshot restores credentials and sessions", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pacearr-credential-migration-"));
+  const raw = new Database(path.join(dir, "pacearr.db"));
+  const restoreDir = mkdtempSync(path.join(os.tmpdir(), "pacearr-credential-restore-"));
+  try {
+    raw.pragma("journal_mode = WAL");
+    runMigrations(raw, undefined, 29);
+    const owner = { plexId: "owner", username: "owner", displayName: "Owner", email: null, avatarUrl: null, plexToken: "fixture-owner-token" };
+    const plex = { serverUrl: "https://plex.example", machineIdentifier: "server", token: "fixture-server-token" };
+    const sonarr = { baseUrl: "https://sonarr.example", apiKey: "fixture-sonarr-key" };
+    const tautulli = { enabled: true, baseUrl: "https://tautulli.example", apiKey: "fixture-tautulli-key" };
+    const settings = { plexOwner: owner, plex, sonarr, tautulli };
+    const stamp = new Date().toISOString();
+    const insert = raw.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)");
+    const read = raw.prepare("SELECT value FROM settings WHERE key = ?").pluck();
+    for (const [setting, value] of Object.entries(settings)) insert.run(setting, JSON.stringify(value), stamp);
+    insert.run("sessionSecret", JSON.stringify("fixture-cookie-signing-key"), stamp);
+    raw.prepare("INSERT INTO sessions (id, plex_id, expires_at, created_at) VALUES (?, ?, ?, ?)")
+      .run(hashSessionId("fixture-session"), owner.plexId, new Date(Date.now() + 300_000).toISOString(), stamp);
+
+    raw.exec(`
+      CREATE TRIGGER force_upgrade_failure BEFORE UPDATE OF value ON settings
+      WHEN OLD.key = 'tautulli' BEGIN SELECT RAISE(ABORT, 'forced credential upgrade failure'); END;
+    `);
+    assert.throws(() => runMigrations(raw), /forced credential upgrade failure/);
+    assert.equal(raw.pragma("user_version", { simple: true }), 29);
+    assert.equal(raw.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'integration_credential_key'").get(), undefined);
+    for (const [setting, value] of Object.entries(settings)) assert.equal(read.get(setting), JSON.stringify(value));
+
+    raw.exec("DROP TRIGGER force_upgrade_failure");
+    runMigrations(raw);
+    for (const setting of Object.keys(credentialFields) as Array<keyof typeof credentialFields>) {
+      const value = JSON.parse(String(read.get(setting)));
+      assert.ok(value[credentialFields[setting]].startsWith(CREDENTIAL_PREFIX));
+      assert.notEqual(value[credentialFields[setting]], Reflect.get(settings[setting], credentialFields[setting]));
+    }
+    const encrypted = JSON.parse(String(read.get("plex"))).token;
+    assert.throws(() => decryptCredential(raw, "plexOwner", owner.plexId, encrypted), /could not be decrypted/);
+    assert.throws(() => decryptCredential(raw, "plex", "another-owner", encrypted), /could not be decrypted/);
+    const replacement = encrypted[CREDENTIAL_PREFIX.length] === "A" ? "B" : "A";
+    const changed = CREDENTIAL_PREFIX + replacement + encrypted.slice(CREDENTIAL_PREFIX.length + 1);
+    assert.throws(() => decryptCredential(raw, "plex", "global", changed), /could not be decrypted/);
+    assert.throws(() => decryptCredential(raw, "plex", "global", "legacy-plaintext"), /could not be decrypted/);
+
+    const snapshot = path.join(restoreDir, "pacearr.db");
+    raw.prepare("VACUUM INTO ?").run(snapshot);
+    const config: RuntimeConfig = { port: 9302, dataDir: restoreDir, sessionCookieName: "pacearr_test", sessionTtlMs: 1000, logLevel: "error" };
+    const restored = new PacearrDatabase(config);
+    assert.equal(restored.getPlexOwnerToken(), owner.plexToken);
+    assert.deepEqual(restored.getPlexSettings(), plex);
+    assert.deepEqual(restored.getSonarrSettings(), sonarr);
+    assert.deepEqual(restored.getTautulliSettings(), tautulli);
+    assert.equal(restored.getSession("fixture-session")?.plexId, owner.plexId);
+    assert.equal(signedValue(restored.getSessionSecret(), "fixture-session"), signedValue("fixture-cookie-signing-key", "fixture-session"));
+
+    const restoredRaw = new Database(snapshot);
+    try {
+      const readRestored = restoredRaw.prepare("SELECT value FROM settings WHERE key = ?").pluck();
+      restored.savePlexSettings(plex);
+      assert.notEqual(JSON.parse(String(readRestored.get("plex"))).token, encrypted, "the same value gets a fresh nonce");
+      restoredRaw.prepare("UPDATE integration_credential_key SET key_material = ?").run(Buffer.alloc(32, 1));
+      assert.throws(() => restored.getPlexSettings(), /could not be decrypted/);
+      const encryptedBeforeKeyLoss = readRestored.get("plex");
+      restoredRaw.exec("DELETE FROM integration_credential_key");
+      assert.throws(() => new PacearrDatabase(config), /Restore a complete database backup/);
+      assert.equal(readRestored.get("plex"), encryptedBeforeKeyLoss);
+    } finally {
+      restoredRaw.close();
+    }
+  } finally {
+    raw.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(restoreDir, { recursive: true, force: true });
+  }
+});
+
+test("credential migration keeps blank and absent settings and refuses unknown future schemas", () => {
+  const raw = new Database(":memory:");
+  try {
+    runMigrations(raw, undefined, 29);
+    const blank = JSON.stringify({ enabled: false, baseUrl: "", apiKey: "" });
+    raw.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('tautulli', ?, '')").run(blank);
+    runMigrations(raw);
+    assert.equal(raw.prepare("SELECT value FROM settings WHERE key = 'tautulli'").pluck().get(), blank);
+    assert.equal(raw.prepare("SELECT 1 FROM settings WHERE key = 'plex'").get(), undefined);
+
+    raw.pragma("user_version = 999");
+    assert.throws(() => runMigrations(raw), /requires a newer Pacearr build/);
+  } finally {
+    raw.close();
   }
 });

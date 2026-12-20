@@ -1,6 +1,6 @@
 import type { ConnectionTestResult, SonarrEpisode, SonarrEpisodeFile, SonarrSeries, SonarrSettings } from "../../shared/types.js";
 import type { Logger } from "../logger.js";
-import { buildIntegrationUrl, fetchIntegration, formatIntegrationError, IntegrationHttpError } from "./request.js";
+import { IntegrationUrlError, buildIntegrationUrl, fetchIntegration, formatIntegrationError, IntegrationHttpError } from "./request.js";
 
 export type SonarrTag = { id: number; label: string };
 
@@ -55,25 +55,31 @@ export class SonarrIntegration {
       },
     }, timeoutMs);
     if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      this.logger.warn("Sonarr request failed", { method, pathname, status: response.status, statusText: response.statusText });
-      throw new IntegrationHttpError(`Sonarr ${response.status} ${response.statusText}: ${body.slice(0, 300)}`, response.status);
+      await response.body?.cancel().catch(() => {});
+      this.logger.warn("Sonarr request failed", { method, pathname, status: response.status });
+      throw new IntegrationHttpError(`Sonarr returned HTTP ${response.status}.`, response.status);
     }
     if (response.status === 204) return undefined as T;
     // Sonarr commonly returns HTTP 200 with an empty body for a successful
     // episode-file deletion. Treat that as success instead of parsing it as JSON.
     const body = await response.text();
-    return body.trim() ? JSON.parse(body) as T : undefined as T;
+    try {
+      return body.trim() ? JSON.parse(body) as T : undefined as T;
+    } catch {
+      throw new Error("Sonarr returned invalid JSON.");
+    }
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
     try {
       const status = await this.request<{ version?: string }>("system/status");
-      this.logger.info("Sonarr connection test succeeded", { version: status.version ?? null });
-      return { ok: true, message: `Connected to Sonarr${status.version ? ` ${status.version}` : ""}.` };
+      if (!status || typeof status !== "object" || Array.isArray(status)) throw new Error("Sonarr returned an invalid status.");
+      this.logger.info("Sonarr connection test succeeded");
+      return { ok: true, message: "Connected to Sonarr." };
     } catch (error) {
-      this.logger.warn("Sonarr connection test failed", { error: formatIntegrationError(error) });
-      return { ok: false, message: formatIntegrationError(error) };
+      const message = error instanceof IntegrationHttpError || error instanceof IntegrationUrlError ? error.message : "Could not connect to Sonarr. Check the server address and API key.";
+      this.logger.warn("Sonarr connection test failed", { error: message });
+      return { ok: false, message };
     }
   }
 

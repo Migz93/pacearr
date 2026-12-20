@@ -1,3 +1,5 @@
+import { PendingWork } from "./shutdown.js";
+import { CredentialStorageError } from "./security/credentials.js";
 import type {
   AppSettings,
   DashboardResponse,
@@ -266,6 +268,7 @@ export class PacearrServices {
   private readonly sessionMonitor: PlexSessionMonitor;
   private readonly sonarrTags: SonarrTagMirror;
   private sessionCheckTrigger?: () => void;
+  private monitorStopping = false;
   /** Serializes all Sonarr and rolling-state mutations for an individual series. */
   private readonly activeSeriesOperations = new Map<number, number>();
   /**
@@ -283,19 +286,26 @@ export class PacearrServices {
   private readonly pendingRollingRetries = new Set<string>();
   private nextEnrollmentOperation = 0;
 
-  constructor(private readonly db: PacearrDatabase, private readonly logger: Logger, private readonly imageCache: ImageCacheService, dataDir: string) {
-    this.plexArtwork = new PlexArtworkService(db, logger, dataDir);
+  constructor(private readonly db: PacearrDatabase, private readonly logger: Logger, private readonly imageCache: ImageCacheService, dataDir: string, private readonly work = new PendingWork()) {
+    this.plexArtwork = new PlexArtworkService(db, logger, dataDir, work);
     this.sessionMonitor = new PlexSessionMonitor(() => this.db.getPlexSettings(), logger, () => this.sessionCheckTrigger?.());
-    this.sonarrTags = new SonarrTagMirror(db, logger, () => this.getSonarr(), (seriesId) => this.activeSeriesOperations.has(seriesId));
+    this.sonarrTags = new SonarrTagMirror(db, logger, () => this.getSonarr(), (seriesId) => this.activeSeriesOperations.has(seriesId), undefined, work);
   }
 
   startPlexSessionMonitor(triggerSessionCheck: () => void): void {
+    if (this.monitorStopping) return;
     this.sessionCheckTrigger = triggerSessionCheck;
     this.sessionMonitor.start();
   }
 
   restartPlexSessionMonitor(): void {
-    this.sessionMonitor.restart();
+    if (!this.monitorStopping) this.sessionMonitor.restart();
+  }
+
+  stopPlexSessionMonitor(): void {
+    this.monitorStopping = true;
+    this.sessionCheckTrigger = undefined;
+    this.sessionMonitor.stop();
   }
 
   getPlexSessionMonitorStatus(): PlexSessionMonitorStatus {
@@ -376,7 +386,7 @@ export class PacearrServices {
   private getPlex() {
     const settings = this.db.getPlexSettings();
     if (!settings) throw new Error("Plex is not configured.");
-    return new PlexIntegration(settings, this.logger);
+    return new PlexIntegration(settings, this.logger, this.work);
   }
 
   private sourceIdentityScope(source: "plex" | "tautulli", ...connectionValues: string[]): string {
@@ -414,10 +424,10 @@ export class PacearrServices {
   }
 
   async discoverPlexUsers() {
-    const owner = this.db.getPlexOwner();
+    const owner = this.db.getPlexOwnerIdentity();
     if (!owner) throw new Error("Plex owner is not configured.");
     const users = await this.getPlex().getFriendsAndOwner(owner);
-    const cachedUsers = await Promise.all(users.map(async (user) => ({
+    const cachedUsers = await this.work.all(users.map(async (user) => ({
       ...user,
       avatarUrl: await this.imageCache.ensureAvatarCached(user.plexUserId, user.avatarUrl),
     })));
@@ -455,7 +465,7 @@ export class PacearrServices {
 
   async listUsers(): Promise<UserListItem[]> {
     const users = this.db.listUsers();
-    await Promise.all(users.map(async (user) => {
+    await this.work.all(users.map(async (user) => {
       if (!user.avatarUrl || user.avatarUrl.startsWith("/images/")) return;
       const cached = await this.imageCache.ensureAvatarCached(user.plexUserId, user.avatarUrl);
       if (cached) this.db.updateUserAvatarUrl(user.id, cached);
@@ -538,7 +548,7 @@ export class PacearrServices {
     const series = await sonarr.getSeries();
     const limit = pLimit(5);
     const progress = createProgressLog(this.logger, "Sonarr library refresh progress", series.length, { phase: "posters" });
-    const items: SonarrLibraryCacheItem[] = await Promise.all(series.map((item) => limit(async () => {
+    const items: SonarrLibraryCacheItem[] = await this.work.all(series.map((item) => limit(async () => {
       const posterUrl = await this.imageCache.ensureSonarrPosterCached(
         item.id,
         sonarr.getPosterUrl(item),
@@ -710,11 +720,7 @@ export class PacearrServices {
     }
 
     const errors: string[] = [];
-    const tautulliSettings = this.db.getTautulliSettings();
-    const repairHistoryAfterTriage = Boolean(
-      this.db.getPlexSettings()?.serverUrl
-      || (tautulliSettings.enabled && tautulliSettings.baseUrl && tautulliSettings.apiKey)
-    );
+    const repairHistoryAfterTriage = this.db.hasPlexConnection() || this.db.hasTautulliConnection();
     const automaticallyEnrolledSeriesIds = new Set<number>();
     for (const item of candidates) {
       const episodeCount = item.statistics?.totalEpisodeCount ?? item.statistics?.episodeCount ?? 0;
@@ -1037,7 +1043,7 @@ export class PacearrServices {
   async getShowDetail(seriesId: number): Promise<ShowDetailResponse> {
     const sonarr = this.getSonarr();
     const rolling = this.db.getRollingShowBySeriesId(seriesId);
-    const [series, episodes] = await Promise.all([
+    const [series, episodes] = await this.work.all([
       sonarr.getSeriesById(seriesId),
       sonarr.getEpisodes(seriesId),
     ]);
@@ -1265,7 +1271,7 @@ export class PacearrServices {
     // simultaneous requests at Sonarr on one page load.
     const limit = pLimit(5);
     const refreshProgress = createProgressLog(this.logger, "Recommendation refresh progress", candidates.length);
-    const built = await Promise.all(candidates.map((series) => limit(async () => {
+    const built = await this.work.all(candidates.map((series) => limit(async () => {
       try {
         const progress = this.db.listLatestUserProgressForSeries(series.id, cutoff);
         const enabledProgress = progress.filter((item) => item.enabled);
@@ -2162,13 +2168,20 @@ export class PacearrServices {
   private plexBehindTautulli(tautulli: TautulliIntegration): () => Promise<PlexIntegration | null> {
     let plex: Promise<PlexIntegration | null> | undefined;
     return () => plex ??= (async () => {
-      const plexSettings = this.db.getPlexSettings();
+      let plexSettings: PlexSettingsInput | null;
+      try {
+        plexSettings = this.db.getPlexSettings();
+      } catch (error) {
+        if (!(error instanceof CredentialStorageError)) throw error;
+        this.logger.warn("Plex metadata fallback unavailable", { error: error.message });
+        return null;
+      }
       if (!plexSettings?.machineIdentifier) return null;
       const tautulliServerId = await tautulli.getPlexServerId().catch((error: unknown) => {
         this.logger.warn("Could not read which Plex server Tautulli uses", { error: error instanceof Error ? error.message : String(error) });
         return null;
       });
-      if (tautulliServerId === plexSettings.machineIdentifier) return new PlexIntegration(plexSettings, this.logger);
+      if (tautulliServerId === plexSettings.machineIdentifier) return new PlexIntegration(plexSettings, this.logger, this.work);
       this.logger.info("Tautulli is not confirmed to read Pacearr's Plex server; items it cannot read count as failed lookups", { tautulliServerId, plexServerId: plexSettings.machineIdentifier });
       return null;
     })();
@@ -2566,7 +2579,6 @@ export class PacearrServices {
     // incoming history against yet.
     const sonarrSeries = this.db.getSonarrLibraryCache()?.items.map((item) => item.series) ?? await this.getSonarr().getSeries();
     const seriesIndex = this.buildSeriesMatchIndex(sonarrSeries);
-    const plexSettings = this.db.getPlexSettings();
     const overlap = 5 * 60 * 1000;
     const syncState = this.db.getHistorySyncState();
     const withOverlap = (cursor: string | null) => cursor ? new Date(new Date(cursor).getTime() - overlap).toISOString() : undefined;
@@ -2586,8 +2598,9 @@ export class PacearrServices {
     const identityLookups = newSourceIdentityLookups();
 
     try {
+      const plexSettings = this.db.getPlexSettings();
       if (!plexSettings) throw new Error("Plex is not configured.");
-      const plex = new PlexIntegration(plexSettings, this.logger);
+      const plex = new PlexIntegration(plexSettings, this.logger, this.work);
       const plexIdentityScope = this.sourceIdentityScope("plex", plexSettings.serverUrl, plexSettings.machineIdentifier, plexSettings.token);
       const { connection: plexConnection, fallbackConnection: plexFallback } = this.plexConnection(plexSettings);
       const plexEvents = await plex.getPlaybackHistory(full ? undefined : resumeFrom(syncState.plex, plexConnection));
@@ -2647,9 +2660,9 @@ export class PacearrServices {
       this.logger.warn("Plex history import failed", { error: message });
     }
 
-    const tautulliSettings = this.db.getTautulliSettings();
-    if (tautulliSettings.enabled && tautulliSettings.baseUrl && tautulliSettings.apiKey) {
-      try {
+    try {
+      const tautulliSettings = this.db.getTautulliSettings();
+      if (tautulliSettings.apiKey) {
         const tautulli = new TautulliIntegration(tautulliSettings, this.logger);
         const tautulliIdentityScope = this.sourceIdentityScope("tautulli", tautulliSettings.baseUrl, tautulliSettings.apiKey);
         const { connection: tautulliConnection, fallbackConnection: tautulliFallback } = await this.tautulliConnection(tautulliSettings, tautulli);
@@ -2734,11 +2747,11 @@ export class PacearrServices {
           syncState.tautulli = { backfillComplete: true, cursor: this.db.getLatestWatchEventAt("tautulli", tautulliConnection), connection: tautulliConnection };
           this.db.saveHistorySyncState(syncState);
         }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        errors.push(message);
-        this.logger.warn("Tautulli history import failed", { error: message });
       }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(message);
+      this.logger.warn("Tautulli history import failed", { error: message });
     }
 
     // Dry-run records watch events but intentionally does not persist Sonarr
@@ -2797,7 +2810,7 @@ export class PacearrServices {
     let seriesIndex = this.buildSeriesMatchIndex(this.db.getSonarrLibraryCache()?.items.map((item) => item.series) ?? await this.getSonarr().getSeries());
     const plexSettings = this.db.getPlexSettings();
     if (!plexSettings) throw new Error("Plex is not configured.");
-    const plex = new PlexIntegration(plexSettings, this.logger);
+    const plex = new PlexIntegration(plexSettings, this.logger, this.work);
     const plexIdentityScope = this.sourceIdentityScope("plex", plexSettings.serverUrl, plexSettings.machineIdentifier, plexSettings.token);
     const { connection: plexConnection, fallbackConnection: plexFallback } = this.plexConnection(plexSettings);
     const events = await plex.getActiveSessions();
@@ -2934,7 +2947,7 @@ export class PacearrServices {
     return { ok: true, message: `Checked ${events.length} active Tautulli sessions.`, processed: events.length, changed };
   }
 
-  async reconcileRollingShows(): Promise<RunResult> {
+  async reconcileRollingShows(signal?: AbortSignal): Promise<RunResult> {
     const settings = this.db.getAppSettings();
     this.logger.info("Rolling monitoring reconciliation started", { viewerActivityWindowDays: settings.viewerActivityWindowDays });
     let changed = 0;
@@ -2942,6 +2955,8 @@ export class PacearrServices {
     const episodeCache: EpisodeCache = new Map();
     const shows = this.db.listRollingShows();
     for (const [index, snapshot] of shows.entries()) {
+      // Finish the current show before stopping; its writes may already have started.
+      signal?.throwIfAborted();
       const operation = this.acquireSeriesOperation(snapshot.sonarrSeriesId);
       if (operation === null) {
         this.logger.info("Skipped reconciliation while another show operation is running", {
